@@ -456,7 +456,10 @@ c2_status_t C2FFMPEGAudioDecodeComponent::onInit() {
 
 c2_status_t C2FFMPEGAudioDecodeComponent::onStop() {
     ALOGD("onStop");
-    return C2_OK;
+    // As in the video component: a stopped component may be started again
+    // without a reset, so drop EOS and decoder state from the last session.
+    deInitDecoder();
+    return initDecoder();
 }
 
 void C2FFMPEGAudioDecodeComponent::onReset() {

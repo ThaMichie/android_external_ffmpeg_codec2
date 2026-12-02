@@ -452,7 +452,12 @@ c2_status_t C2FFMPEGVideoDecodeComponent::onInit() {
 
 c2_status_t C2FFMPEGVideoDecodeComponent::onStop() {
     ALOGD("onStop");
-    return C2_OK;
+    // A stopped component can be started again without a reset (MediaCodec
+    // stop() -> configure() -> start()). Return to the state after onInit(), as
+    // AOSP's soft decoders do in onStop(): otherwise mEOSSignalled from the last
+    // session makes process() ignore every new work item.
+    deInitDecoder();
+    return initDecoder();
 }
 
 void C2FFMPEGVideoDecodeComponent::onReset() {

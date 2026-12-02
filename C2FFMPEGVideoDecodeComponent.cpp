@@ -34,6 +34,14 @@ using android::hardware::graphics::common::V1_0::BufferUsage;
 
 namespace android {
 
+// Frames come from hardware: a hardware decoder (AV_CODEC_CAP_HARDWARE) or a software
+// decoder running a hwaccel (envideo on the Tegra X1: NVDEC). Both download NV12/P010,
+// so both get YUV 4:2:0 semi-planar output buffers and getOutputBuffer() copies planes
+// instead of converting to planar YV12 with swscale.
+static bool hasHwOutput(const AVCodecContext* ctx) {
+    return (ctx->codec->capabilities & AV_CODEC_CAP_HARDWARE) || ctx->hw_device_ctx;
+}
+
 C2FFMPEGVideoDecodeComponent::C2FFMPEGVideoDecodeComponent(
         const C2FFMPEGComponentInfo* componentInfo,
         const std::shared_ptr<C2FFMPEGVideoDecodeInterface>& intf)
@@ -294,7 +302,7 @@ c2_status_t C2FFMPEGVideoDecodeComponent::getOutputBuffer(C2GraphicView* outBuff
     struct SwsContext* currentImgConvertCtx = mImgConvertCtx;
     const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get((AVPixelFormat)mFrame->format);
     enum AVPixelFormat outpixfmt = AV_PIX_FMT_NV12;
-    if (!(mCtx->codec->capabilities & AV_CODEC_CAP_HARDWARE) ||
+    if (!hasHwOutput(mCtx) ||
         layout.planes[C2PlanarLayout::PLANE_U].colInc == 1)
         outpixfmt = AV_PIX_FMT_YUV420P;
     else if (desc && (desc->comp[0].depth == 10))
@@ -504,9 +512,12 @@ c2_status_t C2FFMPEGVideoDecodeComponent::outputFrame(
 
     const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get((AVPixelFormat)mFrame->format);
     int32_t bufpixfmt = HAL_PIXEL_FORMAT_YCBCR_420_888;
+    // getOutputBuffer() fills the block on the CPU, so CPU_WRITE belongs in the usage
+    // for hardware frames too (gralloc may refuse a CPU lock the usage did not ask for)
     uint64_t usage = static_cast<uint64_t>(C2MemoryUsage::CPU_READ) |
+                     static_cast<uint64_t>(C2MemoryUsage::CPU_WRITE) |
                      static_cast<uint64_t>(BufferUsage::VIDEO_DECODER);
-    if (!(mCtx->codec->capabilities & AV_CODEC_CAP_HARDWARE)) {
+    if (!hasHwOutput(mCtx)) {
         bufpixfmt = HAL_PIXEL_FORMAT_YV12;
         usage = static_cast<uint64_t>(C2MemoryUsage::CPU_READ) |
                 static_cast<uint64_t>(C2MemoryUsage::CPU_WRITE);

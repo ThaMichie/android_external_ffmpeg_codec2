@@ -4,6 +4,7 @@
 #include <cutils/properties.h>
 
 #include "ffmpeg_hwaccel.h"
+#include "libavutil/hwcontext.h"
 #include "libavutil/opt.h"
 #include "libavutil/pixdesc.h"
 
@@ -87,9 +88,14 @@ int ffmpeg_hwaccel_get_frame(AVCodecContext *avctx, AVFrame *frame) {
         return AVERROR(ENOMEM);
     }
 
-    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(frame->format);
+    // The bit depth is the frames context's software format's: frame->format is the
+    // hardware format (no components).
+    const AVHWFramesContext *frames = (const AVHWFramesContext *)frame->hw_frames_ctx->data;
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(frames->sw_format);
     output->format = AV_PIX_FMT_NV12;
-    if (!(avctx->codec->capabilities & AV_CODEC_CAP_HARDWARE))
+    // A hwaccel inside a software decoder (envideo) gets semi-planar output buffers
+    // like a hardware decoder (C2FFMPEGVideoDecodeComponent's hasHwOutput())
+    if (!(avctx->codec->capabilities & AV_CODEC_CAP_HARDWARE) && !avctx->hw_device_ctx)
         output->format = AV_PIX_FMT_YUV420P;
     else if (desc && (desc->comp[0].depth == 10))
         output->format = AV_PIX_FMT_P010;

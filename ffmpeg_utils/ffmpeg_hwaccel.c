@@ -53,6 +53,26 @@ int ffmpeg_hwaccel_init(AVCodecContext *avctx) {
 void ffmpeg_hwaccel_deinit(AVCodecContext *avctx __unused) {
 }
 
+// Whether the frame's hardware context can download to fmt. Hardware contexts that only
+// offer their own software format (envideo: NV12 or P010) refuse anything else
+// with ENOSYS, and every frame would be dropped.
+static int ffmpeg_hwaccel_can_transfer(const AVFrame *frame, enum AVPixelFormat fmt) {
+    enum AVPixelFormat *formats = NULL;
+    int ok = 0;
+
+    if (av_hwframe_transfer_get_formats(frame->hw_frames_ctx, AV_HWFRAME_TRANSFER_DIRECTION_FROM,
+                                        &formats, 0) < 0)
+        return 1; // can't tell: try it
+    for (int i = 0; formats[i] != AV_PIX_FMT_NONE; i++) {
+        if (formats[i] == fmt) {
+            ok = 1;
+            break;
+        }
+    }
+    av_freep(&formats);
+    return ok;
+}
+
 int ffmpeg_hwaccel_get_frame(AVCodecContext *avctx, AVFrame *frame) {
     if (!frame->hw_frames_ctx) {
         // Frame is not hw-accel
@@ -73,6 +93,14 @@ int ffmpeg_hwaccel_get_frame(AVCodecContext *avctx, AVFrame *frame) {
         output->format = AV_PIX_FMT_YUV420P;
     else if (desc && (desc->comp[0].depth == 10))
         output->format = AV_PIX_FMT_P010;
+
+    // Otherwise download in the format the device offers first; getOutputBuffer()
+    // converts it to the output buffer's layout with swscale.
+    if (!ffmpeg_hwaccel_can_transfer(frame, output->format)) {
+        ALOGD_IF(DEBUG_HWACCEL, "ffmpeg_hwaccel_get_frame: %s not offered, using the device's format",
+                 av_get_pix_fmt_name(output->format));
+        output->format = AV_PIX_FMT_NONE;
+    }
 
     err = av_hwframe_transfer_data(output, frame, 0);
     if (err < 0) {

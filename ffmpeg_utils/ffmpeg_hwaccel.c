@@ -5,6 +5,7 @@
 
 #include "ffmpeg_hwaccel.h"
 #include "libavutil/hwcontext.h"
+#include "libavutil/hwcontext_drm.h"
 #include "libavutil/opt.h"
 #include "libavutil/pixdesc.h"
 
@@ -129,6 +130,59 @@ int ffmpeg_hwaccel_get_frame(AVCodecContext *avctx, AVFrame *frame) {
     return 0;
 
 fail:
+    av_frame_free(&output);
+    return err;
+}
+
+int ffmpeg_hwaccel_can_zero_copy(const AVFrame *frame) {
+    if (!frame->hw_frames_ctx)
+        return 0;
+    const AVHWFramesContext *frames = (const AVHWFramesContext *)frame->hw_frames_ctx->data;
+    return frames->sw_format == AV_PIX_FMT_NV12;
+}
+
+static void ffmpeg_hwaccel_no_free(void *opaque __unused, uint8_t *data __unused) {
+}
+
+int ffmpeg_hwaccel_transfer_to_dmabuf(const AVFrame *frame, int fd, size_t size,
+                                      uint64_t modifier, const size_t offsets[2],
+                                      const size_t pitches[2]) {
+    AVDRMFrameDescriptor desc = {0};
+    AVFrame *output;
+    int err;
+
+    if (!ffmpeg_hwaccel_can_zero_copy(frame))
+        return AVERROR(ENOSYS);
+
+    desc.nb_objects = 1;
+    desc.objects[0].fd = fd;
+    desc.objects[0].size = size;
+    desc.objects[0].format_modifier = modifier;
+    desc.nb_layers = 1;
+    desc.layers[0].format = ('N' | ('V' << 8) | ('1' << 16) | ((uint32_t)'2' << 24)); // DRM_FORMAT_NV12
+    desc.layers[0].nb_planes = 2;
+    for (int i = 0; i < 2; i++) {
+        desc.layers[0].planes[i].object_index = 0;
+        desc.layers[0].planes[i].offset = offsets[i];
+        desc.layers[0].planes[i].pitch = pitches[i];
+    }
+
+    output = av_frame_alloc();
+    if (!output)
+        return AVERROR(ENOMEM);
+
+    // The descriptor lives on the stack for the duration of the transfer
+    output->format = AV_PIX_FMT_DRM_PRIME;
+    output->width = frame->width;
+    output->height = frame->height;
+    output->data[0] = (uint8_t *)&desc;
+    output->buf[0] = av_buffer_create((uint8_t *)&desc, sizeof(desc), ffmpeg_hwaccel_no_free, NULL, 0);
+    if (!output->buf[0]) {
+        av_frame_free(&output);
+        return AVERROR(ENOMEM);
+    }
+
+    err = av_hwframe_transfer_data(output, frame, 0);
     av_frame_free(&output);
     return err;
 }

@@ -28,6 +28,8 @@ cc_binary {
         "libcodec2_hal_common",
         "libcodec2_soft_common",
         "libcodec2_vndk",
+        "libcutils",
+        "libui",
         "libffmpeg_utils",
         "libsfplugin_ccodec_utils",
         "liblog",

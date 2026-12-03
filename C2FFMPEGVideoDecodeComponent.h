@@ -17,6 +17,7 @@
 #ifndef C2_FFMPEG_VIDEO_DECODE_COMPONENT_H
 #define C2_FFMPEG_VIDEO_DECODE_COMPONENT_H
 
+#include <map>
 #include <deque>
 #include <utility>
 #include <SimpleC2Component.h>
@@ -57,6 +58,7 @@ private:
     c2_status_t receiveFrame(bool* hasPicture);
     c2_status_t getOutputBuffer(C2GraphicView* outBuffer);
     void updateColorAspects();
+    bool writeHwFrameToBlock(const std::shared_ptr<C2GraphicBlock>& block);
     c2_status_t outputFrame(
         const std::unique_ptr<C2Work> &work,
         const std::shared_ptr<C2BlockPool> &pool);
@@ -74,6 +76,17 @@ private:
     // HAL format of the output blocks (0 before the first frame); a change goes out
     // to the client as a pixel format config update
     int32_t mOutputHalFormat = 0;
+    // Hardware frames go straight into the output blocks (VIC writes the gralloc buffer)
+    // when vendor.codec2.ffmpeg.zerocopy is set, until a block layout or the device
+    // refuses it; otherwise they are downloaded and copied
+    bool mZeroCopy = false;
+    // Plane layouts of the output blocks, by the dma-buf's inode (the pool recycles them)
+    struct BlockLayout {
+        size_t size;
+        uint64_t modifier;
+        size_t offsets[2], pitches[2];
+    };
+    std::map<std::pair<uint64_t, uint64_t>, BlockLayout> mBlockLayouts;
     enum AVCodecID mCodecID;
     AVCodecContext* mCtx;
     struct SwsContext *mImgConvertCtx;

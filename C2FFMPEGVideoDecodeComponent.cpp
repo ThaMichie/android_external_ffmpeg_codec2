@@ -18,6 +18,7 @@
 #include <android-base/properties.h>
 #include <log/log.h>
 #include <algorithm>
+#include <optional>
 
 #include <SimpleC2Interface.h>
 #include "C2FFMPEGVideoDecodeComponent.h"
@@ -25,6 +26,11 @@
 #include "libavutil/pixdesc.h"
 
 #include <android/hardware/graphics/common/1.0/types.h>
+#include <aidl/android/hardware/graphics/common/PlaneLayoutComponentType.h>
+#include <C2AllocatorGralloc.h>
+#include <sys/stat.h>
+#include <ui/GraphicBufferMapper.h>
+#include <unistd.h>
 
 using android::hardware::graphics::common::V1_0::BufferUsage;
 
@@ -68,6 +74,10 @@ C2FFMPEGVideoDecodeComponent::~C2FFMPEGVideoDecodeComponent() {
 c2_status_t C2FFMPEGVideoDecodeComponent::initDecoder() {
     mCodedPrimaries = mCodedTransfer = mCodedMatrix = mCodedRange = -1;
     mOutputHalFormat = 0;
+    // Zero-copy output is off until it has passed its tablet test (rollout switch, read
+    // when the decoder starts; the copy path is the default)
+    mZeroCopy = base::GetBoolProperty("vendor.codec2.ffmpeg.zerocopy", false);
+    mBlockLayouts.clear();
     if (! mFFMPEGInitialized) {
         if (initFFmpeg() != C2_OK) {
             ALOGE("initDecoder: FFMPEG initialization failed.");
@@ -282,7 +292,9 @@ c2_status_t C2FFMPEGVideoDecodeComponent::receiveFrame(bool* hasPicture) {
 
     *hasPicture = false;
     if (err == 0) {
-        err = ffmpeg_hwaccel_get_frame(mCtx, mFrame);
+        // Hardware frames that can go straight into the output block stay on the device
+        if (!mZeroCopy || !ffmpeg_hwaccel_can_zero_copy(mFrame))
+            err = ffmpeg_hwaccel_get_frame(mCtx, mFrame);
         if (err == 0) {
             *hasPicture = true;
         } else {
@@ -382,6 +394,88 @@ void C2FFMPEGVideoDecodeComponent::updateColorAspects() {
     if (err != C2_OK) {
         ALOGW("updateColorAspects: config failed err = %d", err);
     }
+}
+
+// Zero-copy output: the hardware frame is written into the block's gralloc buffer by the
+// device (envideo: VIC), with no download to system memory and no CPU copy. Needs the
+// block's plane layout, which gralloc's mapper reports; a layout the device can't write
+// (e.g. a pitch VIC can't use) turns zero-copy off for this decoder instance.
+bool C2FFMPEGVideoDecodeComponent::writeHwFrameToBlock(
+        const std::shared_ptr<C2GraphicBlock>& block) {
+    using aidl::android::hardware::graphics::common::PlaneLayoutComponentType;
+
+    // A plain copy of the C2 handle's ints and fds: deleted, not closed
+    native_handle_t* handle = UnwrapNativeCodec2GrallocHandle(block->handle());
+    if (!handle) {
+        mZeroCopy = false;
+        return false;
+    }
+
+    bool written = false;
+    int fd = handle->numFds > 0 ? handle->data[0] : -1;
+    struct stat st;
+    if (fd >= 0 && fstat(fd, &st) == 0) {
+        const auto key = std::make_pair(static_cast<uint64_t>(st.st_dev),
+                                        static_cast<uint64_t>(st.st_ino));
+        auto it = mBlockLayouts.find(key);
+        if (it == mBlockLayouts.end()) {
+            GraphicBufferMapper& mapper = GraphicBufferMapper::get();
+            buffer_handle_t imported = nullptr;
+            std::vector<ui::PlaneLayout> planes;
+            uint64_t modifier = 0x00ffffffffffffffULL; // DRM_FORMAT_MOD_INVALID
+            bool ok = mapper.importBufferNoValidate(handle, &imported) == OK &&
+                      mapper.getPlaneLayouts(imported, &planes) == OK;
+            if (ok && mapper.getPixelFormatModifier(imported, &modifier) != OK)
+                modifier = 0x00ffffffffffffffULL;
+            if (imported)
+                mapper.freeBuffer(imported);
+
+            // NV12: luma, then interleaved chroma with Cb first
+            ok = ok && planes.size() == 2;
+            if (ok) {
+                ok = false;
+                for (const auto& c : planes[1].components) {
+                    if (c.type.value == static_cast<int64_t>(PlaneLayoutComponentType::CB))
+                        ok = c.offsetInBits == 0;
+                }
+            }
+            off_t end = ok ? lseek(fd, 0, SEEK_END) : -1;
+            if (end <= 0) {
+                ALOGI("writeHwFrameToBlock: no usable NV12 plane layout, copying frames");
+                mZeroCopy = false;
+            } else {
+                BlockLayout layout = {
+                    .size = static_cast<size_t>(end),
+                    .modifier = modifier,
+                    .offsets = { static_cast<size_t>(planes[0].offsetInBytes),
+                                 static_cast<size_t>(planes[1].offsetInBytes) },
+                    .pitches = { static_cast<size_t>(planes[0].strideInBytes),
+                                 static_cast<size_t>(planes[1].strideInBytes) },
+                };
+                it = mBlockLayouts.emplace(key, layout).first;
+            }
+        }
+
+        if (it != mBlockLayouts.end()) {
+            const BlockLayout& l = it->second;
+            int err = ffmpeg_hwaccel_transfer_to_dmabuf(mFrame, fd, l.size, l.modifier,
+                                                        l.offsets, l.pitches);
+            if (err == 0) {
+                written = true;
+            } else {
+                char msg[AV_ERROR_MAX_STRING_SIZE] = {};
+                av_strerror(err, msg, sizeof(msg));
+                ALOGI("writeHwFrameToBlock: the device can't write this block (%s), copying frames",
+                      msg);
+                mZeroCopy = false;
+            }
+        }
+    } else {
+        mZeroCopy = false;
+    }
+
+    native_handle_delete(handle);
+    return written;
 }
 
 c2_status_t C2FFMPEGVideoDecodeComponent::getOutputBuffer(C2GraphicView* outBuffer) {
@@ -609,7 +703,11 @@ c2_status_t C2FFMPEGVideoDecodeComponent::outputFrame(
 
     updateColorAspects();
 
-    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get((AVPixelFormat)mFrame->format);
+    // A hardware frame (zero-copy) has the frames context's software format
+    AVPixelFormat swFormat = (AVPixelFormat)mFrame->format;
+    if (mFrame->hw_frames_ctx)
+        swFormat = ((const AVHWFramesContext *)mFrame->hw_frames_ctx->data)->sw_format;
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(swFormat);
     int32_t bufpixfmt = HAL_PIXEL_FORMAT_YCBCR_420_888;
     // getOutputBuffer() fills the block on the CPU, so CPU_WRITE belongs in the usage
     // for hardware frames too (gralloc may refuse a CPU lock the usage did not ask for)
@@ -646,15 +744,33 @@ c2_status_t C2FFMPEGVideoDecodeComponent::outputFrame(
         return C2_CORRUPTED;
     }
 
-    C2GraphicView wView = block->map().get();
-
-    err = wView.error();
-    if (err != C2_OK) {
-        ALOGE("outputFrame: graphic view map failed err = %d", err);
-        return C2_CORRUPTED;
+    bool written = false;
+    if (mFrame->hw_frames_ctx) {
+        written = writeHwFrameToBlock(block);
+        if (!written) {
+            int dlErr = ffmpeg_hwaccel_get_frame(mCtx, mFrame);
+            if (dlErr < 0) {
+                ALOGE("outputFrame: failed to download the frame err = %d", dlErr);
+                return C2_CORRUPTED;
+            }
+        }
     }
 
-    err = getOutputBuffer(&wView);
+    // The CPU mapping stays alive until the buffer has gone out, as before zero-copy
+    std::optional<C2GraphicView> wView;
+    if (written) {
+        err = C2_OK;
+    } else {
+        wView.emplace(block->map().get());
+
+        err = wView->error();
+        if (err != C2_OK) {
+            ALOGE("outputFrame: graphic view map failed err = %d", err);
+            return C2_CORRUPTED;
+        }
+
+        err = getOutputBuffer(&*wView);
+    }
     if (err == C2_OK) {
         std::shared_ptr<C2Buffer> buffer = createGraphicBuffer(std::move(block), C2Rect(mFrame->width, mFrame->height));
 

@@ -56,6 +56,7 @@ private:
     c2_status_t sendInputBuffer(C2ReadView* inBuffer, int64_t timestamp);
     c2_status_t receiveFrame(bool* hasPicture);
     c2_status_t getOutputBuffer(C2GraphicView* outBuffer);
+    void updateColorAspects();
     c2_status_t outputFrame(
         const std::unique_ptr<C2Work> &work,
         const std::shared_ptr<C2BlockPool> &pool);
@@ -67,6 +68,9 @@ private:
 private:
     const C2FFMPEGComponentInfo* mInfo;
     std::shared_ptr<C2FFMPEGVideoDecodeInterface> mIntf;
+    // The colour description of the last frame, as FFmpeg reports it (AVCOL_*,
+    // the ISO/IEC 23091-2 code points); -1 before the first frame
+    int mCodedPrimaries = -1, mCodedTransfer = -1, mCodedMatrix = -1, mCodedRange = -1;
     enum AVCodecID mCodecID;
     AVCodecContext* mCtx;
     struct SwsContext *mImgConvertCtx;

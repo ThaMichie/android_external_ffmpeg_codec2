@@ -66,6 +66,7 @@ C2FFMPEGVideoDecodeComponent::~C2FFMPEGVideoDecodeComponent() {
 }
 
 c2_status_t C2FFMPEGVideoDecodeComponent::initDecoder() {
+    mCodedPrimaries = mCodedTransfer = mCodedMatrix = mCodedRange = -1;
     if (! mFFMPEGInitialized) {
         if (initFFmpeg() != C2_OK) {
             ALOGE("initDecoder: FFMPEG initialization failed.");
@@ -295,6 +296,93 @@ c2_status_t C2FFMPEGVideoDecodeComponent::receiveFrame(bool* hasPicture) {
     return C2_OK;
 }
 
+// FFmpeg's colour code points (AVCOL_*, ISO/IEC 23091-2) to Codec2's, as AOSP's
+// ColorUtils::convertIsoColorAspectsToCodecAspects and C2Mapper map them
+static C2Color::primaries_t toC2Primaries(int v) {
+    switch (v) {
+        case AVCOL_PRI_RESERVED0:
+        case AVCOL_PRI_UNSPECIFIED: return C2Color::PRIMARIES_UNSPECIFIED;
+        case AVCOL_PRI_BT709:       return C2Color::PRIMARIES_BT709;
+        case AVCOL_PRI_BT470M:      return C2Color::PRIMARIES_BT470_M;
+        case AVCOL_PRI_BT470BG:     return C2Color::PRIMARIES_BT601_625;
+        case AVCOL_PRI_SMPTE170M:
+        case AVCOL_PRI_SMPTE240M:   return C2Color::PRIMARIES_BT601_525;
+        case AVCOL_PRI_FILM:        return C2Color::PRIMARIES_GENERIC_FILM;
+        case AVCOL_PRI_BT2020:      return C2Color::PRIMARIES_BT2020;
+        case AVCOL_PRI_SMPTE431:    return C2Color::PRIMARIES_RP431;
+        case AVCOL_PRI_SMPTE432:    return C2Color::PRIMARIES_EG432;
+        case AVCOL_PRI_EBU3213:     return C2Color::PRIMARIES_EBU3213;
+        default:                    return C2Color::PRIMARIES_OTHER;
+    }
+}
+
+static C2Color::transfer_t toC2Transfer(int v) {
+    switch (v) {
+        case AVCOL_TRC_RESERVED0:
+        case AVCOL_TRC_UNSPECIFIED:  return C2Color::TRANSFER_UNSPECIFIED;
+        case AVCOL_TRC_BT709:
+        case AVCOL_TRC_SMPTE170M:
+        case AVCOL_TRC_BT2020_10:
+        case AVCOL_TRC_BT2020_12:    return C2Color::TRANSFER_170M;
+        case AVCOL_TRC_GAMMA22:      return C2Color::TRANSFER_GAMMA22;
+        case AVCOL_TRC_GAMMA28:      return C2Color::TRANSFER_GAMMA28;
+        case AVCOL_TRC_SMPTE240M:    return C2Color::TRANSFER_240M;
+        case AVCOL_TRC_LINEAR:       return C2Color::TRANSFER_LINEAR;
+        case AVCOL_TRC_IEC61966_2_4: return C2Color::TRANSFER_XVYCC;
+        case AVCOL_TRC_BT1361_ECG:   return C2Color::TRANSFER_BT1361;
+        case AVCOL_TRC_IEC61966_2_1: return C2Color::TRANSFER_SRGB;
+        case AVCOL_TRC_SMPTE2084:    return C2Color::TRANSFER_ST2084;
+        case AVCOL_TRC_SMPTE428:     return C2Color::TRANSFER_ST428;
+        case AVCOL_TRC_ARIB_STD_B67: return C2Color::TRANSFER_HLG;
+        default:                     return C2Color::TRANSFER_OTHER;
+    }
+}
+
+static C2Color::matrix_t toC2Matrix(int v) {
+    switch (v) {
+        case AVCOL_SPC_UNSPECIFIED: return C2Color::MATRIX_UNSPECIFIED;
+        case AVCOL_SPC_BT709:       return C2Color::MATRIX_BT709;
+        case AVCOL_SPC_FCC:         return C2Color::MATRIX_FCC47_73_682;
+        case AVCOL_SPC_BT470BG:
+        case AVCOL_SPC_SMPTE170M:   return C2Color::MATRIX_BT601;
+        case AVCOL_SPC_SMPTE240M:   return C2Color::MATRIX_240M;
+        case AVCOL_SPC_BT2020_NCL:  return C2Color::MATRIX_BT2020;
+        case AVCOL_SPC_BT2020_CL:   return C2Color::MATRIX_BT2020_CONSTANT;
+        default:                    return C2Color::MATRIX_OTHER;
+    }
+}
+
+static C2Color::range_t toC2Range(int v) {
+    switch (v) {
+        case AVCOL_RANGE_MPEG: return C2Color::RANGE_LIMITED;
+        case AVCOL_RANGE_JPEG: return C2Color::RANGE_FULL;
+        // no full-range flag in the bitstream means limited range (as AOSP reads VUI)
+        default:               return C2Color::RANGE_LIMITED;
+    }
+}
+
+// Publish the bitstream's colour description when it changes, so the output buffers
+// (and from them the layer's dataspace) carry it instead of a guess from the frame size
+void C2FFMPEGVideoDecodeComponent::updateColorAspects() {
+    if (mFrame->color_primaries == mCodedPrimaries && mFrame->color_trc == mCodedTransfer &&
+        mFrame->colorspace == mCodedMatrix && mFrame->color_range == mCodedRange) {
+        return;
+    }
+    mCodedPrimaries = mFrame->color_primaries;
+    mCodedTransfer = mFrame->color_trc;
+    mCodedMatrix = mFrame->colorspace;
+    mCodedRange = mFrame->color_range;
+
+    C2StreamColorAspectsInfo::input coded(0u, toC2Range(mCodedRange),
+            toC2Primaries(mCodedPrimaries), toC2Transfer(mCodedTransfer),
+            toC2Matrix(mCodedMatrix));
+    std::vector<std::unique_ptr<C2SettingResult>> failures;
+    c2_status_t err = mIntf->config({ &coded }, C2_MAY_BLOCK, &failures);
+    if (err != C2_OK) {
+        ALOGW("updateColorAspects: config failed err = %d", err);
+    }
+}
+
 c2_status_t C2FFMPEGVideoDecodeComponent::getOutputBuffer(C2GraphicView* outBuffer) {
     uint8_t* data[4];
     int linesize[4];
@@ -515,6 +603,8 @@ c2_status_t C2FFMPEGVideoDecodeComponent::outputFrame(
         }
     }
 
+    updateColorAspects();
+
     const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get((AVPixelFormat)mFrame->format);
     int32_t bufpixfmt = HAL_PIXEL_FORMAT_YCBCR_420_888;
     // getOutputBuffer() fills the block on the CPU, so CPU_WRITE belongs in the usage
@@ -554,6 +644,7 @@ c2_status_t C2FFMPEGVideoDecodeComponent::outputFrame(
         std::shared_ptr<C2Buffer> buffer = createGraphicBuffer(std::move(block), C2Rect(mFrame->width, mFrame->height));
 
         buffer->setInfo(mIntf->getPixelFormatInfo());
+        buffer->setInfo(mIntf->getColorAspects());
 
         if (work && c2_cntr64_t(mFrame->best_effort_timestamp) == work->input.ordinal.frameIndex) {
             prunePendingWorksUntil(work);

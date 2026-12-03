@@ -29,6 +29,7 @@ cc_binary {
         "libcodec2_soft_common",
         "libcodec2_vndk",
         "libffmpeg_utils",
+        "libsfplugin_ccodec_utils",
         "liblog",
         "libstagefright_foundation",
         "libswresample",

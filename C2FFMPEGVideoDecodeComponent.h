@@ -71,6 +71,9 @@ private:
     // The colour description of the last frame, as FFmpeg reports it (AVCOL_*,
     // the ISO/IEC 23091-2 code points); -1 before the first frame
     int mCodedPrimaries = -1, mCodedTransfer = -1, mCodedMatrix = -1, mCodedRange = -1;
+    // HAL format of the output blocks (0 before the first frame); a change goes out
+    // to the client as a pixel format config update
+    int32_t mOutputHalFormat = 0;
     enum AVCodecID mCodecID;
     AVCodecContext* mCtx;
     struct SwsContext *mImgConvertCtx;

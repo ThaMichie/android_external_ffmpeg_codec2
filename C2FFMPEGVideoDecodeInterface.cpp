@@ -21,6 +21,7 @@
 
 #include <media/stagefright/foundation/MediaDefs.h>
 #include "C2FFMPEGVideoDecodeInterface.h"
+#include <Codec2CommonUtils.h>
 
 namespace android {
 
@@ -286,10 +287,19 @@ C2FFMPEGVideoDecodeInterface::C2FFMPEGVideoDecodeInterface(
             .withSetter(ColorAspectsSetter, mDefaultColorAspects, mCodedColorAspects)
             .build());
 
+    // 8-bit 4:2:0 always; P010 for 10-bit streams when the client asks for it (MediaCodec
+    // COLOR_FormatYUVP010) and gralloc can allocate it. Otherwise 10-bit frames are
+    // converted to 8 bits, as AOSP's software decoders do.
+    std::vector<uint32_t> pixelFormats = {HAL_PIXEL_FORMAT_YCBCR_420_888};
+    if (isHalPixelFormatSupported((AHardwareBuffer_Format)HAL_PIXEL_FORMAT_YCBCR_P010)) {
+        pixelFormats.push_back(HAL_PIXEL_FORMAT_YCBCR_P010);
+    }
     addParameter(
             DefineParam(mPixelFormat, C2_PARAMKEY_PIXEL_FORMAT)
-            .withConstValue(new C2StreamPixelFormatInfo::output(
+            .withDefault(new C2StreamPixelFormatInfo::output(
                                  0u, HAL_PIXEL_FORMAT_YCBCR_420_888))
+            .withFields({C2F(mPixelFormat, value).oneOf(pixelFormats)})
+            .withSetter(Setter<decltype(*mPixelFormat)>::StrictValueWithNoDeps)
             .build());
 
     addParameter(

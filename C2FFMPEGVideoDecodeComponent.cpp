@@ -67,6 +67,7 @@ C2FFMPEGVideoDecodeComponent::~C2FFMPEGVideoDecodeComponent() {
 
 c2_status_t C2FFMPEGVideoDecodeComponent::initDecoder() {
     mCodedPrimaries = mCodedTransfer = mCodedMatrix = mCodedRange = -1;
+    mOutputHalFormat = 0;
     if (! mFFMPEGInitialized) {
         if (initFFmpeg() != C2_OK) {
             ALOGE("initDecoder: FFMPEG initialization failed.");
@@ -390,11 +391,14 @@ c2_status_t C2FFMPEGVideoDecodeComponent::getOutputBuffer(C2GraphicView* outBuff
     struct SwsContext* currentImgConvertCtx = mImgConvertCtx;
     const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get((AVPixelFormat)mFrame->format);
     enum AVPixelFormat outpixfmt = AV_PIX_FMT_NV12;
-    if (!hasHwOutput(mCtx) ||
+    // the block's format decides: P010 only when the client asked for it, otherwise
+    // swscale converts 10-bit frames to 8 bits
+    if (mOutputHalFormat == HAL_PIXEL_FORMAT_YCBCR_P010)
+        outpixfmt = AV_PIX_FMT_P010;
+    else if (!hasHwOutput(mCtx) ||
         layout.planes[C2PlanarLayout::PLANE_U].colInc == 1)
         outpixfmt = AV_PIX_FMT_YUV420P;
-    else if (desc && (desc->comp[0].depth == 10))
-        outpixfmt = AV_PIX_FMT_P010;
+    (void)desc;
 
     data[0] = outBuffer->data()[C2PlanarLayout::PLANE_Y];
     data[1] = outBuffer->data()[C2PlanarLayout::PLANE_U];
@@ -612,12 +616,23 @@ c2_status_t C2FFMPEGVideoDecodeComponent::outputFrame(
     uint64_t usage = static_cast<uint64_t>(C2MemoryUsage::CPU_READ) |
                      static_cast<uint64_t>(C2MemoryUsage::CPU_WRITE) |
                      static_cast<uint64_t>(BufferUsage::VIDEO_DECODER);
-    if (!hasHwOutput(mCtx)) {
+    if (desc && desc->comp[0].depth == 10 &&
+        mIntf->getPixelFormatInfo()->value == HAL_PIXEL_FORMAT_YCBCR_P010) {
+        // 10-bit output, as the client configured (both hw and sw frames)
+        bufpixfmt = HAL_PIXEL_FORMAT_YCBCR_P010;
+    } else if (!hasHwOutput(mCtx)) {
         bufpixfmt = HAL_PIXEL_FORMAT_YV12;
         usage = static_cast<uint64_t>(C2MemoryUsage::CPU_READ) |
                 static_cast<uint64_t>(C2MemoryUsage::CPU_WRITE);
-    } else if (desc && (desc->comp[0].depth == 10)) {
-        bufpixfmt = HAL_PIXEL_FORMAT_YCBCR_P010;
+    }
+    if (bufpixfmt != mOutputHalFormat) {
+        // tell the client which format the buffers now have (CCodec sizes and converts
+        // its output buffers from it); YV12 and flexible 4:2:0 are both 8-bit 4:2:0
+        int32_t clientFormat = bufpixfmt == HAL_PIXEL_FORMAT_YCBCR_P010
+                ? HAL_PIXEL_FORMAT_YCBCR_P010 : HAL_PIXEL_FORMAT_YCBCR_420_888;
+        C2StreamPixelFormatInfo::output pixelFormat(0u, clientFormat);
+        configUpdate.push_back(C2Param::Copy(pixelFormat));
+        mOutputHalFormat = bufpixfmt;
     }
 
     const C2MemoryUsage memoryUsage(usage);

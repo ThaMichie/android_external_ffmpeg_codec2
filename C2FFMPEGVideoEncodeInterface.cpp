@@ -20,6 +20,7 @@
 
 #include <media/stagefright/foundation/MediaDefs.h>
 #include "C2FFMPEGVideoEncodeInterface.h"
+#include <android-C2Buffer.h>  // after C2Buffer.h
 
 namespace android {
 
@@ -53,10 +54,13 @@ C2FFMPEGVideoEncodeInterface::C2FFMPEGVideoEncodeInterface(
             .withConstValue(new C2ComponentAttributesSetting(C2Component::ATTRIB_IS_TEMPORAL))
             .build());
 
+    // Input buffers are read by the CPU (conversion) or by VIC (their dma-buf): gralloc's
+    // video encoder usage, as hardware encoders ask for, lets the allocator lay them out
+    // for the hardware (on Tegra: pitches VIC reads)
     addParameter(
             DefineParam(mUsage, C2_PARAMKEY_INPUT_STREAM_USAGE)
             .withConstValue(new C2StreamUsageTuning::input(
-                    0u, (uint64_t)C2MemoryUsage::CPU_READ))
+                    0u, (uint64_t)(C2MemoryUsage::CPU_READ | C2AndroidMemoryUsage::HW_CODEC_READ)))
             .build());
 
     // One picture in flight on the engine while the next is prepared (async_depth 2)

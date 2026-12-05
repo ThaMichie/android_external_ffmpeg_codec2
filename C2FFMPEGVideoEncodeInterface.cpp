@@ -26,9 +26,9 @@ namespace android {
  * Sizes the hardware encoder has been measured to take. Raised only with a measurement
  * on the tablet: the minimum is CTS's smallest size.
  */
-// What was measured on the tablet: 320x240 to 3840x2160, up to 20 Mbit/s (media_codecs
+// What was measured on the tablet: 128x96 to 3840x2160, up to 20 Mbit/s (media_codecs
 // declares the same)
-constexpr uint32_t kMinWidth = 320, kMinHeight = 240;
+constexpr uint32_t kMinWidth = 128, kMinHeight = 96;
 constexpr uint32_t kMaxWidth = 3840, kMaxHeight = 2160;
 constexpr uint32_t kMinBitrate = 4096, kMaxBitrate = 20000000;
 

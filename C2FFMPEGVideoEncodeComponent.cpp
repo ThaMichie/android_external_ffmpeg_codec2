@@ -211,6 +211,8 @@ c2_status_t C2FFMPEGVideoEncodeComponent::openEncoder() {
         if (mode == C2Config::BITRATE_CONST)
             mCtx->rc_max_rate = bitrate;
     }
+    mBitrate = bitrate;
+    mFrameRate = fps;
     if (syncUs < 0)
         mCtx->gop_size = INT_MAX;               // only the first picture is a sync frame
     else if (syncUs == 0)
@@ -346,10 +348,28 @@ c2_status_t C2FFMPEGVideoEncodeComponent::sendFrame(const std::unique_ptr<C2Work
     frame->opaque = (void*)(uintptr_t)work->input.ordinal.frameIndex.peeku();
 
     bool syncRequested;
+    uint32_t bitrate;
+    float fps;
     {
         C2InterfaceHelper::Lock lock = mIntf->lock();
         syncRequested = mIntf->getRequestSync_l()->value;
+        bitrate = mIntf->getBitrate();
+        fps = mIntf->getFrameRate();
     }   // config() takes the same lock
+    // Bitrate and frame rate may change while running: the encoder fills its rate-control
+    // set-up from the context for each picture, so the change applies from this frame on
+    // (pictures already queued on the engine keep the old values)
+    if (bitrate != mBitrate || fps != mFrameRate) {
+        ALOGD("sendFrame: %u -> %u bit/s, %.2f -> %.2f fps", mBitrate, bitrate, mFrameRate, fps);
+        mCtx->bit_rate = bitrate;
+        if (mCtx->rc_max_rate)
+            mCtx->rc_max_rate = bitrate;
+        if (mCtx->rc_buffer_size)
+            mCtx->rc_buffer_size = bitrate;
+        mCtx->framerate = av_d2q(fps, 1000);
+        mBitrate = bitrate;
+        mFrameRate = fps;
+    }
     if (syncRequested) {
         frame->pict_type = AV_PICTURE_TYPE_I;   // hw_base_encode makes it an IDR
         C2StreamRequestSyncFrameTuning::output clear(0u, C2_FALSE);

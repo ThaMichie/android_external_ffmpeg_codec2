@@ -74,6 +74,8 @@ private:
     AVPacket* mPacket = nullptr;
     bool mCsdSent = false;
     bool mEOSSignalled = false;
+    uint32_t mBitrate = 0;    // what the encoder was last given
+    float mFrameRate = 0;
 };
 
 } // namespace android

@@ -149,6 +149,7 @@ c2_status_t C2FFMPEGVideoEncodeComponent::openEncoder() {
 
     uint32_t width, height, bitrate;
     C2Config::bitrate_mode_t mode;
+    uint32_t quality;
     float fps;
     int64_t syncUs;
     std::shared_ptr<C2StreamColorAspectsInfo::output> aspects;
@@ -159,6 +160,7 @@ c2_status_t C2FFMPEGVideoEncodeComponent::openEncoder() {
         fps = mIntf->getFrameRate();
         bitrate = mIntf->getBitrate();
         mode = mIntf->getBitrateMode();
+        quality = mIntf->getQuality();
         syncUs = mIntf->getSyncFramePeriodUs();
         aspects = mIntf->getCodedColorAspects();
     }
@@ -202,13 +204,18 @@ c2_status_t C2FFMPEGVideoEncodeComponent::openEncoder() {
     mCtx->hw_frames_ctx = av_buffer_ref(mFramesRef);
     mCtx->bit_rate = bitrate;
     mCtx->max_b_frames = 0;
-    // Constant and variable bitrate: the firmware's picture-level rate control (mode 1, bits
-    // per pixel, the one that came closest in the sweep); constant QP when the client
-    // ignores bitrate. Constant bitrate also caps the peak and holds a 1 s buffer.
-    if (mode != C2Config::BITRATE_IGNORE) {
-        av_opt_set_int(mCtx->priv_data, "fw_rc", 1, 0);   // not every encoder has it yet
+    // Constant quality (BITRATE_IGNORE): quality 0..100 to QP 51..16. Bitrate modes: the
+    // encoder's driver rate control with a 1 s buffer; the interface offers only the modes
+    // that met their target on the tablet.
+    if (mode == C2Config::BITRATE_IGNORE) {
+        av_opt_set_int(mCtx->priv_data, "qp", lround(51 - std::min(quality, 100u) * 0.35), 0);
+        mCtx->bit_rate = 0;
+    } else {
+        const char* rc = mode == C2Config::BITRATE_CONST_SKIP_ALLOWED ? "cbr_fd" :
+                         mode == C2Config::BITRATE_CONST ? "cbr" : "vbr";
+        av_opt_set(mCtx->priv_data, "rc", rc, 0);     // not every encoder has it yet
         mCtx->rc_buffer_size = bitrate;
-        if (mode == C2Config::BITRATE_CONST)
+        if (mode == C2Config::BITRATE_CONST || mode == C2Config::BITRATE_CONST_SKIP_ALLOWED)
             mCtx->rc_max_rate = bitrate;
     }
     mBitrate = bitrate;

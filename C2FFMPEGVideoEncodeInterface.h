@@ -33,6 +33,7 @@ public:
     float getFrameRate() const { return mFrameRate->value; }
     uint32_t getBitrate() const { return mBitrate->value; }
     C2Config::bitrate_mode_t getBitrateMode() const { return mBitrateMode->value; }
+    uint32_t getQuality() const { return mQuality->value; }
     C2Config::profile_t getProfile() const { return mProfileLevel->profile; }
     C2Config::level_t getLevel() const { return mProfileLevel->level; }
     int64_t getSyncFramePeriodUs() const { return mSyncFramePeriod->value; }
@@ -61,6 +62,7 @@ private:
     std::shared_ptr<C2StreamFrameRateInfo::output> mFrameRate;
     std::shared_ptr<C2StreamBitrateInfo::output> mBitrate;
     std::shared_ptr<C2StreamBitrateModeTuning::output> mBitrateMode;
+    std::shared_ptr<C2StreamQualityTuning::output> mQuality;
     std::shared_ptr<C2StreamIntraRefreshTuning::output> mIntraRefresh;
     std::shared_ptr<C2StreamProfileLevelInfo::output> mProfileLevel;
     std::shared_ptr<C2StreamSyncFrameIntervalTuning::output> mSyncFramePeriod;

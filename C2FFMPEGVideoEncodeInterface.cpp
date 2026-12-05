@@ -87,15 +87,23 @@ C2FFMPEGVideoEncodeInterface::C2FFMPEGVideoEncodeInterface(
             .build());
 
     /*
-     * TODO(nvenc2): until the firmware's rate control is measured (modes 1-3), every mode
-     * runs at constant QP. This component is not declared in media_codecs before that.
+     * Declared modes are the measured ones only: constant quality (MediaCodec CQ, which the
+     * framework maps to BITRATE_IGNORE) until the encoder's bitrate modes meet their target
+     * on the tablet; media_codecs says the same.
      */
     addParameter(
             DefineParam(mBitrateMode, C2_PARAMKEY_BITRATE_MODE)
-            .withDefault(new C2StreamBitrateModeTuning::output(0u, C2Config::BITRATE_VARIABLE))
-            .withFields({C2F(mBitrateMode, value).oneOf({
-                    C2Config::BITRATE_CONST, C2Config::BITRATE_VARIABLE, C2Config::BITRATE_IGNORE})})
+            .withDefault(new C2StreamBitrateModeTuning::output(0u, C2Config::BITRATE_IGNORE))
+            .withFields({C2F(mBitrateMode, value).oneOf({C2Config::BITRATE_IGNORE})})
             .withSetter(Setter<decltype(*mBitrateMode)>::StrictValueWithNoDeps)
+            .build());
+
+    // Constant quality: 0 (smallest) to 100 (best), mapped to the encoder's QP
+    addParameter(
+            DefineParam(mQuality, C2_PARAMKEY_QUALITY)
+            .withDefault(new C2StreamQualityTuning::output(0u, 80))
+            .withFields({C2F(mQuality, value).inRange(0, 100)})
+            .withSetter(Setter<decltype(*mQuality)>::NonStrictValueWithNoDeps)
             .build());
 
     // Intra refresh: not offered until the firmware's mode is measured

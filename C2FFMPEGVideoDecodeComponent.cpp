@@ -74,9 +74,9 @@ C2FFMPEGVideoDecodeComponent::~C2FFMPEGVideoDecodeComponent() {
 c2_status_t C2FFMPEGVideoDecodeComponent::initDecoder() {
     mCodedPrimaries = mCodedTransfer = mCodedMatrix = mCodedRange = -1;
     mOutputHalFormat = 0;
-    // Zero-copy output is off until it has passed its tablet test (rollout switch, read
-    // when the decoder starts; the copy path is the default)
-    mZeroCopy = base::GetBoolProperty("vendor.codec2.ffmpeg.zerocopy", false);
+    // Each decoder starts on the zero-copy path; a block the device can't write moves
+    // that decoder to the copy path (writeHwFrameToBlock)
+    mZeroCopy = true;
     mBlockLayouts.clear();
     if (! mFFMPEGInitialized) {
         if (initFFmpeg() != C2_OK) {

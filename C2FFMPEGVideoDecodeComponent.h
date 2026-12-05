@@ -77,9 +77,8 @@ private:
     // to the client as a pixel format config update
     int32_t mOutputHalFormat = 0;
     // Hardware frames go straight into the output blocks (VIC writes the gralloc buffer)
-    // when vendor.codec2.ffmpeg.zerocopy is set, until a block layout or the device
-    // refuses it; otherwise they are downloaded and copied
-    bool mZeroCopy = false;
+    // until a block layout or the device refuses it; then they are downloaded and copied
+    bool mZeroCopy = true;
     // Plane layouts of the output blocks, by the dma-buf's inode (the pool recycles them)
     struct BlockLayout {
         size_t size;

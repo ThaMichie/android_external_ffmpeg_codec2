@@ -26,9 +26,11 @@ namespace android {
  * Sizes the hardware encoder has been measured to take. Raised only with a measurement
  * on the tablet: the minimum is CTS's smallest size.
  */
-constexpr uint32_t kMinWidth = 176, kMinHeight = 144;
-constexpr uint32_t kMaxWidth = 1920, kMaxHeight = 1088;
-constexpr uint32_t kMinBitrate = 4096, kMaxBitrate = 50000000;
+// What was measured on the tablet: 320x240 to 3840x2160, up to 20 Mbit/s (media_codecs
+// declares the same)
+constexpr uint32_t kMinWidth = 320, kMinHeight = 240;
+constexpr uint32_t kMaxWidth = 3840, kMaxHeight = 2160;
+constexpr uint32_t kMinBitrate = 4096, kMaxBitrate = 20000000;
 
 C2FFMPEGVideoEncodeInterface::C2FFMPEGVideoEncodeInterface(
         const C2FFMPEGComponentInfo* componentInfo,
@@ -130,7 +132,8 @@ C2FFMPEGVideoEncodeInterface::C2FFMPEGVideoEncodeInterface(
                         C2Config::LEVEL_AVC_1_2, C2Config::LEVEL_AVC_1_3,
                         C2Config::LEVEL_AVC_2, C2Config::LEVEL_AVC_2_1, C2Config::LEVEL_AVC_2_2,
                         C2Config::LEVEL_AVC_3, C2Config::LEVEL_AVC_3_1, C2Config::LEVEL_AVC_3_2,
-                        C2Config::LEVEL_AVC_4, C2Config::LEVEL_AVC_4_1, C2Config::LEVEL_AVC_4_2}),
+                        C2Config::LEVEL_AVC_4, C2Config::LEVEL_AVC_4_1, C2Config::LEVEL_AVC_4_2,
+                        C2Config::LEVEL_AVC_5, C2Config::LEVEL_AVC_5_1}),
             })
             .withSetter(ProfileLevelSetter, mSize, mFrameRate, mBitrate)
             .build());
@@ -235,6 +238,8 @@ static const struct {
     { C2Config::LEVEL_AVC_4,   245760, 8192, 20000 },
     { C2Config::LEVEL_AVC_4_1, 245760, 8192, 50000 },
     { C2Config::LEVEL_AVC_4_2, 522240, 8704, 50000 },
+    { C2Config::LEVEL_AVC_5,   589824, 22080, 135000 },
+    { C2Config::LEVEL_AVC_5_1, 983040, 36864, 240000 },
 };
 
 // The client's level if it fits the stream, else the lowest level that does (as AOSP's

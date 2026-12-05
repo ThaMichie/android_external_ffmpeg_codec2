@@ -16,6 +16,7 @@
 
 #define LOG_TAG "C2FFMPEGVideoEncodeInterface"
 #include <log/log.h>
+#include <algorithm>
 
 #include <media/stagefright/foundation/MediaDefs.h>
 #include "C2FFMPEGVideoEncodeInterface.h"
@@ -109,6 +110,31 @@ C2FFMPEGVideoEncodeInterface::C2FFMPEGVideoEncodeInterface(
             .withDefault(new C2StreamQualityTuning::output(0u, 80))
             .withFields({C2F(mQuality, value).inRange(0, 100)})
             .withSetter(Setter<decltype(*mQuality)>::NonStrictValueWithNoDeps)
+            .build());
+
+    // QP bounds per picture type (MediaFormat video-qp-*-min/max), clamped to H.264's 1..51
+    addParameter(
+            DefineParam(mPictureQuantization, C2_PARAMKEY_PICTURE_QUANTIZATION)
+            .withDefault(C2StreamPictureQuantizationTuning::output::AllocShared(0 /* flex */, 0u))
+            .withFields({
+                C2F(mPictureQuantization, m.values[0].type_).oneOf(
+                        {C2Config::I_FRAME, C2Config::P_FRAME, C2Config::B_FRAME}),
+                C2F(mPictureQuantization, m.values[0].min).any(),
+                C2F(mPictureQuantization, m.values[0].max).any()})
+            .withSetter(PictureQuantizationSetter)
+            .build());
+
+    // GOP: the encoder codes I and P pictures only, so B-frame requests are clamped to 0, and
+    // with no reordering the input delay is 0
+    addParameter(
+            DefineParam(mGop, C2_PARAMKEY_GOP)
+            .withDefault(C2StreamGopTuning::output::AllocShared(0 /* flex */, 0u))
+            .withFields({C2F(mGop, m.values[0].type_).any(), C2F(mGop, m.values[0].count).any()})
+            .withSetter(GopSetter)
+            .build());
+    addParameter(
+            DefineParam(mActualInputDelay, C2_PARAMKEY_INPUT_DELAY)
+            .withConstValue(new C2PortActualDelayTuning::input(0u))
             .build());
 
     // Intra refresh: not offered until the firmware's mode is measured
@@ -217,6 +243,45 @@ C2R C2FFMPEGVideoEncodeInterface::BitrateSetter(bool mayBlock __unused,
     else if (me.v.value > kMaxBitrate)
         me.set().value = kMaxBitrate;
     return C2R::Ok();
+}
+
+// QP bounds: each entry's min and max within H.264's 1..51, min not above max
+C2R C2FFMPEGVideoEncodeInterface::PictureQuantizationSetter(bool mayBlock __unused,
+        C2P<C2StreamPictureQuantizationTuning::output>& me) {
+    for (size_t i = 0; i < me.v.flexCount(); ++i) {
+        int32_t qmax = std::clamp<int32_t>(me.v.m.values[i].max, 1, 51);
+        int32_t qmin = std::clamp<int32_t>(me.v.m.values[i].min, 1, qmax);
+        me.set().m.values[i].max = qmax;
+        me.set().m.values[i].min = qmin;
+    }
+    return C2R::Ok();
+}
+
+// No B pictures: a layer of P and B pictures keeps its P pictures only
+C2R C2FFMPEGVideoEncodeInterface::GopSetter(bool mayBlock __unused,
+        C2P<C2StreamGopTuning::output>& me) {
+    for (size_t i = 0; i < me.v.flexCount(); ++i) {
+        if (me.v.m.values[i].type_ == C2Config::picture_type_t(C2Config::P_FRAME | C2Config::B_FRAME) &&
+                me.v.m.values[i].count != 0)
+            me.set().m.values[i].count = 0;
+    }
+    return C2R::Ok();
+}
+
+// QP bounds that hold for every coded picture type (I and P): the encoder has one range
+void C2FFMPEGVideoEncodeInterface::getQpRange_l(int* qmin, int* qmax) const {
+    int lo = 1, hi = 51;
+    for (size_t i = 0; i < mPictureQuantization->flexCount(); ++i) {
+        const C2PictureQuantizationStruct& q = mPictureQuantization->m.values[i];
+        if (q.type_ == C2Config::I_FRAME || q.type_ == C2Config::P_FRAME) {
+            lo = std::max<int>(lo, q.min);
+            hi = std::min<int>(hi, q.max);
+        }
+    }
+    if (lo > hi)
+        lo = hi;
+    *qmin = lo;
+    *qmax = hi;
 }
 
 // H.264 Table A-1 (Baseline): macroblocks per second, macroblocks per frame, kbit/s

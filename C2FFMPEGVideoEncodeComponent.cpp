@@ -16,6 +16,7 @@
 
 #define LOG_TAG "C2FFMPEGVideoEncodeComponent"
 #include <log/log.h>
+#include <algorithm>
 #include <cmath>
 #include <mutex>
 
@@ -150,6 +151,7 @@ c2_status_t C2FFMPEGVideoEncodeComponent::openEncoder() {
     uint32_t width, height, bitrate;
     C2Config::bitrate_mode_t mode;
     uint32_t quality;
+    int qpMin, qpMax;
     float fps;
     int64_t syncUs;
     std::shared_ptr<C2StreamColorAspectsInfo::output> aspects;
@@ -161,6 +163,7 @@ c2_status_t C2FFMPEGVideoEncodeComponent::openEncoder() {
         bitrate = mIntf->getBitrate();
         mode = mIntf->getBitrateMode();
         quality = mIntf->getQuality();
+        mIntf->getQpRange_l(&qpMin, &qpMax);
         syncUs = mIntf->getSyncFramePeriodUs();
         aspects = mIntf->getCodedColorAspects();
     }
@@ -208,7 +211,8 @@ c2_status_t C2FFMPEGVideoEncodeComponent::openEncoder() {
     // encoder's driver rate control with a 1 s buffer; the interface offers only the modes
     // that met their target on the tablet.
     if (mode == C2Config::BITRATE_IGNORE) {
-        av_opt_set_int(mCtx->priv_data, "qp", lround(51 - std::min(quality, 100u) * 0.35), 0);
+        av_opt_set_int(mCtx->priv_data, "qp",
+                       std::clamp<long>(lround(51 - std::min(quality, 100u) * 0.35), qpMin, qpMax), 0);
         mCtx->bit_rate = 0;
     } else {
         const char* rc = mode == C2Config::BITRATE_CONST_SKIP_ALLOWED ? "cbr_fd" :
@@ -218,6 +222,9 @@ c2_status_t C2FFMPEGVideoEncodeComponent::openEncoder() {
         if (mode == C2Config::BITRATE_CONST || mode == C2Config::BITRATE_CONST_SKIP_ALLOWED)
             mCtx->rc_max_rate = bitrate;
     }
+    // the client's QP bounds (MediaFormat video-qp-*-min/max) for the rate control
+    mCtx->qmin = qpMin;
+    mCtx->qmax = qpMax;
     mBitrate = bitrate;
     mFrameRate = fps;
     if (syncUs < 0)

@@ -22,6 +22,7 @@
 #include "C2FFMPEGAudioDecodeComponent.h"
 #include "C2FFMPEGAudioDecodeInterface.h"
 #include "C2FFMPEGVideoDecodeComponent.h"
+#include "C2FFMPEGVideoEncodeComponent.h"
 #include "C2FFMPEGVideoDecodeInterface.h"
 
 #include "C2FFMPEGComponentStore.h"
@@ -43,6 +44,15 @@ static const C2FFMPEGComponentInfo kFFMPEGVideoComponents[] = {
 
 static const size_t kNumVideoComponents =
     (sizeof(kFFMPEGVideoComponents) / sizeof(kFFMPEGVideoComponents[0]));
+
+// Hardware encoders through FFmpeg (h264_envideo: NVENC on the Tegra X1); listed only
+// where the encoder opens (C2FFMPEGVideoEncodeComponent::isAvailable)
+static const C2FFMPEGComponentInfo kFFMPEGVideoEncoders[] = {
+    { "c2.ffmpeg.h264.encoder"  , MEDIA_MIMETYPE_VIDEO_AVC   , AV_CODEC_ID_H264       },
+};
+
+static const size_t kNumVideoEncoders =
+    (sizeof(kFFMPEGVideoEncoders) / sizeof(kFFMPEGVideoEncoders[0]));
 
 static const C2FFMPEGComponentInfo kFFMPEGAudioComponents[] = {
     { "c2.ffmpeg.aac.decoder"   , MEDIA_MIMETYPE_AUDIO_AAC          , AV_CODEC_ID_AAC    },
@@ -92,6 +102,16 @@ c2_status_t C2FFMPEGComponentStore::createComponent(
             return C2_OK;
         }
     }
+    for (int i = 0; i < kNumVideoEncoders; i++) {
+        auto info = &kFFMPEGVideoEncoders[i];
+        if (name == info->name) {
+            component->reset();
+            *component = std::shared_ptr<C2Component>(
+                    new C2FFMPEGVideoEncodeComponent(
+                            info, std::make_shared<C2FFMPEGVideoEncodeInterface>(info, mReflectorHelper)));
+            return C2_OK;
+        }
+    }
     return C2_NOT_FOUND;
 }
 
@@ -116,6 +136,16 @@ c2_status_t C2FFMPEGComponentStore::createInterface(
             *interface = std::shared_ptr<C2ComponentInterface>(
                     new SimpleInterface<C2FFMPEGVideoDecodeInterface>(
                             info->name, 0, std::make_shared<C2FFMPEGVideoDecodeInterface>(info, mReflectorHelper)));
+            return C2_OK;
+        }
+    }
+    for (int i = 0; i < kNumVideoEncoders; i++) {
+        auto info = &kFFMPEGVideoEncoders[i];
+        if (name == info->name) {
+            interface->reset();
+            *interface = std::shared_ptr<C2ComponentInterface>(
+                    new SimpleInterface<C2FFMPEGVideoEncodeInterface>(
+                            info->name, 0, std::make_shared<C2FFMPEGVideoEncodeInterface>(info, mReflectorHelper)));
             return C2_OK;
         }
     }
@@ -151,6 +181,17 @@ std::vector<std::shared_ptr<const C2Component::Traits>>
                 traits->domain = C2Component::DOMAIN_VIDEO;
                 traits->kind = C2Component::KIND_DECODER;
                 traits->mediaType = kFFMPEGVideoComponents[i].mediaType;
+                traits->rank = defaultRankVideo;
+                ret.push_back(traits);
+            }
+            for (int i = 0; i < kNumVideoEncoders; i++) {
+                if (!C2FFMPEGVideoEncodeComponent::isAvailable(&kFFMPEGVideoEncoders[i]))
+                    continue;
+                auto traits = std::make_shared<C2Component::Traits>();
+                traits->name = kFFMPEGVideoEncoders[i].name;
+                traits->domain = C2Component::DOMAIN_VIDEO;
+                traits->kind = C2Component::KIND_ENCODER;
+                traits->mediaType = kFFMPEGVideoEncoders[i].mediaType;
                 traits->rank = defaultRankVideo;
                 ret.push_back(traits);
             }

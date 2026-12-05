@@ -20,6 +20,7 @@
 #include <cmath>
 #include <mutex>
 
+#include <android-base/properties.h>
 #include <SimpleC2Interface.h>
 #include "C2FFMPEGVideoEncodeComponent.h"
 
@@ -198,6 +199,11 @@ c2_status_t C2FFMPEGVideoEncodeComponent::openEncoder() {
     mSwFrame->height = codedH;
     if (av_frame_get_buffer(mSwFrame, 0) < 0)
         return C2_NO_MEMORY;
+    // Threads of the CPU input conversion (1: on the component's thread alone)
+    unsigned threads = base::GetIntProperty("vendor.codec2.ffmpeg.enc.threads", 4, 1, 8);
+    if (threads != mConvertThreads)
+        mConverter.reset();
+    mConvertThreads = threads;
 
     mCtx->width = width;
     mCtx->height = height;
@@ -287,6 +293,8 @@ c2_status_t C2FFMPEGVideoEncodeComponent::onFlush_sm() {
  * NV12 staging frame, edges repeated up to the coded size, then uploaded to a hardware
  * frame (VIC or CPU, by the envideo device). Gralloc dma-bufs in the encoder's block-linear
  * layout will skip this copy (docs: "Surface input design").
+ * The conversion is C2FFMPEGYuvConvert's: NEON where the layout allows, the frame split
+ * into slices of rows over a few threads (vendor.codec2.ffmpeg.enc.threads, default 4).
  */
 c2_status_t C2FFMPEGVideoEncodeComponent::fillFrame(const C2GraphicView& view, AVFrame* hwFrame) {
     const C2PlanarLayout& layout = view.layout();
@@ -297,12 +305,6 @@ c2_status_t C2FFMPEGVideoEncodeComponent::fillFrame(const C2GraphicView& view, A
     const C2PlaneInfo& yp = layout.planes[C2PlanarLayout::PLANE_Y];
     const C2PlaneInfo& up = layout.planes[C2PlanarLayout::PLANE_U];
     const C2PlaneInfo& vp = layout.planes[C2PlanarLayout::PLANE_V];
-    const uint8_t* y = view.data()[C2PlanarLayout::PLANE_Y];
-    const uint8_t* u = view.data()[C2PlanarLayout::PLANE_U];
-    const uint8_t* v = view.data()[C2PlanarLayout::PLANE_V];
-    int w = view.width(), h = view.height();
-    int cw = (w + 1) / 2, ch = (h + 1) / 2;
-    int codedW = mSwFrame->width, codedH = mSwFrame->height;
     if (yp.colInc != 1) {
         ALOGE("fillFrame: luma column increment %d", yp.colInc);
         return C2_BAD_VALUE;
@@ -310,25 +312,23 @@ c2_status_t C2FFMPEGVideoEncodeComponent::fillFrame(const C2GraphicView& view, A
     if (av_frame_make_writable(mSwFrame) < 0)
         return C2_NO_MEMORY;
 
-    uint8_t* dy = mSwFrame->data[0];
-    uint8_t* duv = mSwFrame->data[1];
-    int ly = mSwFrame->linesize[0], luv = mSwFrame->linesize[1];
-    for (int r = 0; r < codedH; r++) {
-        const uint8_t* s = y + (ptrdiff_t)std::min(r, h - 1) * yp.rowInc;
-        memcpy(dy + (ptrdiff_t)r * ly, s, w);
-        memset(dy + (ptrdiff_t)r * ly + w, s[w - 1], codedW - w);
-    }
-    for (int r = 0; r < codedH / 2; r++) {
-        int sr = std::min(r, ch - 1);
-        const uint8_t* su = u + (ptrdiff_t)sr * up.rowInc;
-        const uint8_t* sv = v + (ptrdiff_t)sr * vp.rowInc;
-        uint8_t* d = duv + (ptrdiff_t)r * luv;
-        for (int c = 0; c < codedW / 2; c++) {
-            int sc = std::min(c, cw - 1);
-            d[2 * c]     = su[sc * up.colInc];
-            d[2 * c + 1] = sv[sc * vp.colInc];
-        }
-    }
+    // NEON for planar, NV12 and NV21 input, in slices on mConvertThreads threads
+    YuvSource src = {
+        .y = view.data()[C2PlanarLayout::PLANE_Y],
+        .u = view.data()[C2PlanarLayout::PLANE_U],
+        .v = view.data()[C2PlanarLayout::PLANE_V],
+        .yStride = yp.rowInc, .uStride = up.rowInc, .vStride = vp.rowInc,
+        .uColInc = up.colInc, .vColInc = vp.colInc,
+        .width = (int)view.width(), .height = (int)view.height(),
+    };
+    Nv12Dest dst = {
+        .y = mSwFrame->data[0], .uv = mSwFrame->data[1],
+        .yStride = mSwFrame->linesize[0], .uvStride = mSwFrame->linesize[1],
+        .width = mSwFrame->width, .height = mSwFrame->height,
+    };
+    if (!mConverter && mConvertThreads > 1)
+        mConverter = std::make_unique<SliceRunner>(mConvertThreads);
+    yuv420ToNv12(src, dst, mConverter.get());
 
     int err = av_hwframe_get_buffer(mFramesRef, hwFrame, 0);
     if (err >= 0)

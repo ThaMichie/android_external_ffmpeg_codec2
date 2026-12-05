@@ -16,6 +16,7 @@ cc_binary {
         "C2FFMPEGVideoDecodeInterface.cpp",
         "C2FFMPEGVideoEncodeComponent.cpp",
         "C2FFMPEGVideoEncodeInterface.cpp",
+        "C2FFMPEGYuvConvert.cpp",
         "main.cpp",
     ],
     shared_libs: [

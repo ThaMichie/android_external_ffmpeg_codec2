@@ -17,9 +17,11 @@
 #ifndef C2_FFMPEG_VIDEO_ENCODE_COMPONENT_H
 #define C2_FFMPEG_VIDEO_ENCODE_COMPONENT_H
 
+#include <memory>
 #include <SimpleC2Component.h>
 #include "C2FFMPEGCommon.h"
 #include "C2FFMPEGVideoEncodeInterface.h"
+#include "C2FFMPEGYuvConvert.h"
 
 namespace android {
 
@@ -76,6 +78,9 @@ private:
     bool mEOSSignalled = false;
     uint32_t mBitrate = 0;    // what the encoder was last given
     float mFrameRate = 0;
+    // Threads of the CPU input conversion, started with its first use
+    unsigned mConvertThreads = 1;
+    std::unique_ptr<SliceRunner> mConverter;
 };
 
 } // namespace android

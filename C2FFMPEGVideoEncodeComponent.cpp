@@ -485,6 +485,16 @@ void C2FFMPEGVideoEncodeComponent::process(
         work->workletsProcessed = 1u;
         return;
     }
+    // A stream that ends before its first frame: nothing to encode, no encoder to open
+    // (CTS CodecEncoderTest#testOnlyEos; flushing an encoder that got no frame failed)
+    if (!mCtx && work->input.buffers.empty()) {
+        work->workletsProcessed = 1u;
+        if (eos) {
+            mEOSSignalled = true;
+            work->worklets.front()->output.flags = C2FrameData::FLAG_END_OF_STREAM;
+        }
+        return;
+    }
     if (!mCtx) {
         c2_status_t res = openEncoder();
         if (res != C2_OK) {

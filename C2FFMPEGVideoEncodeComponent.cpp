@@ -23,6 +23,7 @@
 #include <android-base/properties.h>
 #include <SimpleC2Interface.h>
 #include "C2FFMPEGVideoEncodeComponent.h"
+#include "ffmpeg_utils.h"
 
 #include <aidl/android/hardware/graphics/common/PlaneLayoutComponentType.h>
 #include <C2AllocatorGralloc.h>
@@ -97,6 +98,8 @@ C2FFMPEGVideoEncodeComponent::C2FFMPEGVideoEncodeComponent(
 
 C2FFMPEGVideoEncodeComponent::~C2FFMPEGVideoEncodeComponent() {
     closeEncoder();
+    if (mFFMPEGInitialized)
+        deInitFFmpeg();
 }
 
 /*
@@ -149,6 +152,14 @@ c2_status_t C2FFMPEGVideoEncodeComponent::onInit() {
 }
 
 c2_status_t C2FFMPEGVideoEncodeComponent::openEncoder() {
+    // As the decoders: FFmpeg's own messages to logcat, at debug.ffmpeg.loglevel
+    if (!mFFMPEGInitialized) {
+        if (initFFmpeg() != C2_OK) {
+            ALOGE("openEncoder: FFmpeg initialization failed");
+            return C2_NO_INIT;
+        }
+        mFFMPEGInitialized = true;
+    }
     const char* name = encoderName(mInfo->codecID);
     const AVCodec* codec = name ? avcodec_find_encoder_by_name(name) : nullptr;
     if (!codec) {

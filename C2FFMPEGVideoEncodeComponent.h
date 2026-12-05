@@ -88,6 +88,7 @@ private:
     AVPacket* mPacket = nullptr;
     bool mCsdSent = false;
     bool mEOSSignalled = false;
+    bool mFFMPEGInitialized = false;   // initFFmpeg(): FFmpeg's log to logcat
     uint32_t mBitrate = 0;    // what the encoder was last given
     float mFrameRate = 0;
     // Threads of the CPU input conversion, started with its first use

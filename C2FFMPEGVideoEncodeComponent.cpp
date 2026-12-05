@@ -24,8 +24,15 @@
 #include <SimpleC2Interface.h>
 #include "C2FFMPEGVideoEncodeComponent.h"
 
+#include <aidl/android/hardware/graphics/common/PlaneLayoutComponentType.h>
+#include <C2AllocatorGralloc.h>
+#include <sys/stat.h>
+#include <ui/GraphicBufferMapper.h>
+#include <unistd.h>
+
 extern "C" {
 #include "libavutil/hwcontext.h"
+#include "libavutil/hwcontext_drm.h"
 #include "libavutil/imgutils.h"
 #include "libavutil/opt.h"
 }
@@ -172,7 +179,18 @@ c2_status_t C2FFMPEGVideoEncodeComponent::openEncoder() {
     // size and crops in the SPS (1080 lines coded as 1088)
     int codedW = alignUp(width, 16), codedH = alignUp(height, 16);
 
-    if (av_hwdevice_ctx_create(&mDeviceRef, AV_HWDEVICE_TYPE_ENVIDEO, nullptr, nullptr, 0) < 0) {
+    // Input blocks VIC reads itself (uploadBlock) until it has passed its tablet test: off
+    // unless vendor.codec2.ffmpeg.enc.zerocopy is true. vic_read_align: the source pitch
+    // alignment the device asks for (256 unless set; for measuring whether VIC reads less)
+    mZeroCopy = base::GetBoolProperty("vendor.codec2.ffmpeg.enc.zerocopy", false);
+    mInputLayouts.clear();
+    AVDictionary* devOpts = nullptr;
+    std::string readAlign = base::GetProperty("vendor.codec2.ffmpeg.enc.vic_read_align", "");
+    if (!readAlign.empty())
+        av_dict_set(&devOpts, "vic_read_align", readAlign.c_str(), 0);
+    int devErr = av_hwdevice_ctx_create(&mDeviceRef, AV_HWDEVICE_TYPE_ENVIDEO, nullptr, devOpts, 0);
+    av_dict_free(&devOpts);
+    if (devErr < 0) {
         ALOGE("openEncoder: no envideo device");
         return C2_NO_INIT;
     }
@@ -197,6 +215,9 @@ c2_status_t C2FFMPEGVideoEncodeComponent::openEncoder() {
     mSwFrame->format = AV_PIX_FMT_NV12;
     mSwFrame->width = codedW;
     mSwFrame->height = codedH;
+    // The chroma siting both input paths give VIC, so that they produce the same frames
+    // (left, as H.264 decoders' frames carry it on the tested VIC download path)
+    mSwFrame->chroma_location = AVCHROMA_LOC_LEFT;
     if (av_frame_get_buffer(mSwFrame, 0) < 0)
         return C2_NO_MEMORY;
     // Threads of the CPU input conversion (1: on the component's thread alone)
@@ -340,23 +361,169 @@ c2_status_t C2FFMPEGVideoEncodeComponent::fillFrame(const C2GraphicView& view, A
     return C2_OK;
 }
 
+/*
+ * The input block's plane layout as gralloc's mapper reports it, cached per buffer (by the
+ * dma-buf's inode: the input pool recycles a few buffers). 8-bit 4:2:0 in one dma-buf:
+ * NV12, NV21 or three planes (described as YUV420 with the U and V offsets in place, YV12
+ * included); anything else is not usable.
+ */
+const C2FFMPEGVideoEncodeComponent::InputLayout* C2FFMPEGVideoEncodeComponent::getInputLayout(
+        const native_handle_t* handle, int fd) {
+    using aidl::android::hardware::graphics::common::PlaneLayoutComponentType;
+
+    struct stat st;
+    if (fstat(fd, &st) != 0)
+        return nullptr;
+    const auto key = std::make_pair(static_cast<uint64_t>(st.st_dev), static_cast<uint64_t>(st.st_ino));
+    auto it = mInputLayouts.find(key);
+    if (it != mInputLayouts.end())
+        return &it->second;
+
+    InputLayout layout = {};
+    GraphicBufferMapper& mapper = GraphicBufferMapper::get();
+    buffer_handle_t imported = nullptr;
+    std::vector<ui::PlaneLayout> planes;
+    uint64_t modifier = 0x00ffffffffffffffULL;  // DRM_FORMAT_MOD_INVALID
+    bool ok = mapper.importBufferNoValidate(handle, &imported) == OK &&
+              mapper.getPlaneLayouts(imported, &planes) == OK;
+    if (ok && mapper.getPixelFormatModifier(imported, &modifier) != OK)
+        modifier = 0x00ffffffffffffffULL;
+    if (imported)
+        mapper.freeBuffer(imported);
+
+    // Where each component is: plane offset plus the component's offset, sample increment
+    struct Comp { int64_t offset = -1; int64_t inc = 0, stride = 0; bool subsampled = false; };
+    Comp y, u, v;
+    for (const auto& p : ok ? planes : std::vector<ui::PlaneLayout>()) {
+        for (const auto& c : p.components) {
+            Comp* dst = c.type.value == static_cast<int64_t>(PlaneLayoutComponentType::Y)  ? &y :
+                        c.type.value == static_cast<int64_t>(PlaneLayoutComponentType::CB) ? &u :
+                        c.type.value == static_cast<int64_t>(PlaneLayoutComponentType::CR) ? &v : nullptr;
+            if (!dst || c.offsetInBits % 8 || c.sizeInBits != 8 || p.sampleIncrementInBits % 8)
+                continue;
+            dst->offset = p.offsetInBytes + c.offsetInBits / 8;
+            dst->inc = p.sampleIncrementInBits / 8;
+            dst->stride = p.strideInBytes;
+            dst->subsampled = p.horizontalSubsampling == 2 && p.verticalSubsampling == 2;
+        }
+    }
+    off_t end = lseek(fd, 0, SEEK_END);
+    ok = ok && end > 0 && y.offset >= 0 && y.inc == 1 && u.offset >= 0 && v.offset >= 0 &&
+         u.subsampled && v.subsampled && u.stride == v.stride;
+    layout.size = ok ? static_cast<size_t>(end) : 0;
+    layout.modifier = modifier;
+    layout.offsets[0] = y.offset;
+    layout.pitches[0] = y.stride;
+    if (ok && u.inc == 2 && v.inc == 2 && v.offset == u.offset + 1) {
+        layout.fourcc = 'N' | ('V' << 8) | ('1' << 16) | ((uint32_t)'2' << 24);    // DRM_FORMAT_NV12
+        layout.planes = 2;
+        layout.offsets[1] = u.offset;
+    } else if (ok && u.inc == 2 && v.inc == 2 && u.offset == v.offset + 1) {
+        layout.fourcc = 'N' | ('V' << 8) | ('2' << 16) | ((uint32_t)'1' << 24);    // DRM_FORMAT_NV21
+        layout.planes = 2;
+        layout.offsets[1] = v.offset;
+    } else if (ok && u.inc == 1 && v.inc == 1) {
+        layout.fourcc = 'Y' | ('U' << 8) | ('1' << 16) | ((uint32_t)'2' << 24);    // DRM_FORMAT_YUV420
+        layout.planes = 3;
+        layout.offsets[1] = u.offset;
+        layout.offsets[2] = v.offset;
+    }
+    layout.pitches[1] = layout.pitches[2] = u.stride;
+    if (!layout.planes)
+        ALOGI("getInputLayout: no 8-bit 4:2:0 layout in the input buffer (%zu planes)", planes.size());
+    return &mInputLayouts.emplace(key, layout).first->second;
+}
+
+/*
+ * Zero-copy input: VIC reads the block's gralloc buffer (the client's YUV as it wrote it)
+ * and writes the encoder's hardware frame, with no CPU pass over the pixels. false when
+ * that is not possible (layout, pitch, the device), the frame is then filled on the CPU;
+ * a refusal of the device moves this encoder to the CPU path for good.
+ */
+bool C2FFMPEGVideoEncodeComponent::uploadBlock(const C2ConstGraphicBlock& block, AVFrame* hwFrame) {
+    const C2Rect crop = block.crop();
+    if (crop.left || crop.top)
+        return false;   // plane starts would lose their alignment
+
+    // A plain copy of the C2 handle's ints and fds: deleted, not closed
+    native_handle_t* handle = UnwrapNativeCodec2GrallocHandle(block.handle());
+    if (!handle) {
+        mZeroCopy = false;
+        return false;
+    }
+    int fd = handle->numFds > 0 ? handle->data[0] : -1;
+    const InputLayout* l = fd >= 0 ? getInputLayout(handle, fd) : nullptr;
+    bool done = false;
+    if (l && l->planes && block.fence().wait(1000000000LL) != C2_OK) {
+        // Not written yet (ByteBuffer input comes without a fence): the CPU path waits
+        native_handle_delete(handle);
+        return false;
+    }
+    if (l && l->planes) {
+        AVDRMFrameDescriptor desc = {};
+        desc.nb_objects = 1;
+        desc.objects[0].fd = fd;
+        desc.objects[0].size = l->size;
+        desc.objects[0].format_modifier = l->modifier;
+        desc.nb_layers = 1;
+        desc.layers[0].format = l->fourcc;
+        desc.layers[0].nb_planes = l->planes;
+        for (int i = 0; i < l->planes; i++) {
+            desc.layers[0].planes[i].object_index = 0;
+            desc.layers[0].planes[i].offset = l->offsets[i];
+            desc.layers[0].planes[i].pitch = l->pitches[i];
+        }
+
+        AVFrame* src = av_frame_alloc();
+        int err = src ? 0 : AVERROR(ENOMEM);
+        if (src) {
+            // The descriptor lives on the stack for the duration of the transfer
+            src->format = AV_PIX_FMT_DRM_PRIME;
+            src->width = crop.width;
+            src->height = crop.height;
+            src->chroma_location = mSwFrame->chroma_location;
+            src->data[0] = reinterpret_cast<uint8_t*>(&desc);
+            err = av_hwframe_get_buffer(mFramesRef, hwFrame, 0);
+            if (err >= 0)
+                err = av_hwframe_transfer_data(hwFrame, src, 0);
+            av_frame_free(&src);
+        }
+        if (err >= 0) {
+            done = true;
+        } else {
+            ALOGI("uploadBlock: the device can't read the input blocks (%s, %ux%u, fourcc %#x, "
+                  "pitches %zu/%zu), converting on the CPU", av_err2str(err), crop.width,
+                  crop.height, l->fourcc, l->pitches[0], l->pitches[1]);
+            av_frame_unref(hwFrame);
+            mZeroCopy = false;
+        }
+    } else {
+        mZeroCopy = false;
+    }
+    native_handle_delete(handle);
+    return done;
+}
+
 c2_status_t C2FFMPEGVideoEncodeComponent::sendFrame(const std::unique_ptr<C2Work>& work) {
-    std::shared_ptr<C2GraphicView> view;
     std::shared_ptr<C2Buffer> buffer = work->input.buffers.front();
     const C2ConstGraphicBlock block = buffer->data().graphicBlocks().front();
-    view = std::make_shared<C2GraphicView>(block.map().get());
-    if (view->error() != C2_OK) {
-        ALOGE("sendFrame: cannot map the input block: %d", view->error());
-        return C2_CORRUPTED;
-    }
 
     AVFrame* frame = av_frame_alloc();
     if (!frame)
         return C2_NO_MEMORY;
-    c2_status_t res = fillFrame(*view, frame);
-    if (res != C2_OK) {
-        av_frame_free(&frame);
-        return res;
+    if (!mZeroCopy || !uploadBlock(block, frame)) {
+        // The CPU path: the block mapped for reading, converted and uploaded
+        C2GraphicView view = block.map().get();
+        if (view.error() != C2_OK) {
+            ALOGE("sendFrame: cannot map the input block: %d", view.error());
+            av_frame_free(&frame);
+            return C2_CORRUPTED;
+        }
+        c2_status_t res = fillFrame(view, frame);
+        if (res != C2_OK) {
+            av_frame_free(&frame);
+            return res;
+        }
     }
     frame->pts = work->input.ordinal.timestamp.peekll();
     frame->opaque = (void*)(uintptr_t)work->input.ordinal.frameIndex.peeku();

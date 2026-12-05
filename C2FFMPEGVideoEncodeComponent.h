@@ -17,7 +17,9 @@
 #ifndef C2_FFMPEG_VIDEO_ENCODE_COMPONENT_H
 #define C2_FFMPEG_VIDEO_ENCODE_COMPONENT_H
 
+#include <map>
 #include <memory>
+#include <utility>
 #include <SimpleC2Component.h>
 #include "C2FFMPEGCommon.h"
 #include "C2FFMPEGVideoEncodeInterface.h"
@@ -57,6 +59,16 @@ private:
     c2_status_t openEncoder();
     void closeEncoder();
     c2_status_t fillFrame(const C2GraphicView& view, AVFrame* hwFrame);
+    // Plane layout of an input buffer (gralloc mapper), for VIC to read it as a dma-buf
+    struct InputLayout {
+        uint32_t fourcc = 0;    // DRM format: NV12, NV21 or YUV420 (0: not usable)
+        int planes = 0;
+        size_t size = 0;
+        uint64_t modifier = 0;
+        size_t offsets[3] = {}, pitches[3] = {};
+    };
+    const InputLayout* getInputLayout(const native_handle_t* handle, int fd);
+    bool uploadBlock(const C2ConstGraphicBlock& block, AVFrame* hwFrame);
     c2_status_t sendFrame(const std::unique_ptr<C2Work>& work);
     c2_status_t receivePackets(
         const std::unique_ptr<C2Work>& work,
@@ -81,6 +93,10 @@ private:
     // Threads of the CPU input conversion, started with its first use
     unsigned mConvertThreads = 1;
     std::unique_ptr<SliceRunner> mConverter;
+    // VIC reads the input blocks (vendor.codec2.ffmpeg.enc.zerocopy) until a block layout
+    // or the device refuses; then the CPU converts them
+    bool mZeroCopy = false;
+    std::map<std::pair<uint64_t, uint64_t>, InputLayout> mInputLayouts;
 };
 
 } // namespace android

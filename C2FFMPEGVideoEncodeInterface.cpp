@@ -87,14 +87,17 @@ C2FFMPEGVideoEncodeInterface::C2FFMPEGVideoEncodeInterface(
             .build());
 
     /*
-     * Declared modes are the measured ones only: constant quality (MediaCodec CQ, which the
-     * framework maps to BITRATE_IGNORE) until the encoder's bitrate modes meet their target
-     * on the tablet; media_codecs says the same.
+     * Declared modes are the measured ones only, as in media_codecs: constant quality
+     * (MediaCodec CQ, which the framework maps to BITRATE_IGNORE), and VBR and CBR,
+     * which met their target on the tablet (within 2.4 %, no buffer overflow). CBR
+     * with frame dropping/filler (CBR_FD) waits until its filler path has been
+     * exercised.
      */
     addParameter(
             DefineParam(mBitrateMode, C2_PARAMKEY_BITRATE_MODE)
-            .withDefault(new C2StreamBitrateModeTuning::output(0u, C2Config::BITRATE_IGNORE))
-            .withFields({C2F(mBitrateMode, value).oneOf({C2Config::BITRATE_IGNORE})})
+            .withDefault(new C2StreamBitrateModeTuning::output(0u, C2Config::BITRATE_VARIABLE))
+            .withFields({C2F(mBitrateMode, value).oneOf({
+                    C2Config::BITRATE_IGNORE, C2Config::BITRATE_VARIABLE, C2Config::BITRATE_CONST})})
             .withSetter(Setter<decltype(*mBitrateMode)>::StrictValueWithNoDeps)
             .build());
 

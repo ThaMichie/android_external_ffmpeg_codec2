@@ -159,7 +159,8 @@ c2_status_t C2FFMPEGVideoEncodeComponent::openEncoder() {
         syncUs = mIntf->getSyncFramePeriodUs();
         aspects = mIntf->getCodedColorAspects();
     }
-    // TODO(nvenc2): sizes that are not multiples of 16 need SPS cropping in h264_envideo
+    // Frames at the coded size (edges repeated, see fillFrame); the encoder gets the real
+    // size and crops in the SPS (1080 lines coded as 1088)
     int codedW = alignUp(width, 16), codedH = alignUp(height, 16);
 
     if (av_hwdevice_ctx_create(&mDeviceRef, AV_HWDEVICE_TYPE_ENVIDEO, nullptr, nullptr, 0) < 0) {
@@ -190,8 +191,8 @@ c2_status_t C2FFMPEGVideoEncodeComponent::openEncoder() {
     if (av_frame_get_buffer(mSwFrame, 0) < 0)
         return C2_NO_MEMORY;
 
-    mCtx->width = codedW;
-    mCtx->height = codedH;
+    mCtx->width = width;
+    mCtx->height = height;
     mCtx->time_base = AVRational{1, 1000000};   // Codec2 timestamps are microseconds
     mCtx->framerate = av_d2q(fps, 1000);
     mCtx->pix_fmt = AV_PIX_FMT_ENVIDEO;

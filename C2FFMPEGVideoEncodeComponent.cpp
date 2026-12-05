@@ -25,6 +25,7 @@
 extern "C" {
 #include "libavutil/hwcontext.h"
 #include "libavutil/imgutils.h"
+#include "libavutil/opt.h"
 }
 
 namespace android {
@@ -147,6 +148,7 @@ c2_status_t C2FFMPEGVideoEncodeComponent::openEncoder() {
     }
 
     uint32_t width, height, bitrate;
+    C2Config::bitrate_mode_t mode;
     float fps;
     int64_t syncUs;
     std::shared_ptr<C2StreamColorAspectsInfo::output> aspects;
@@ -156,6 +158,7 @@ c2_status_t C2FFMPEGVideoEncodeComponent::openEncoder() {
         height = mIntf->getHeight();
         fps = mIntf->getFrameRate();
         bitrate = mIntf->getBitrate();
+        mode = mIntf->getBitrateMode();
         syncUs = mIntf->getSyncFramePeriodUs();
         aspects = mIntf->getCodedColorAspects();
     }
@@ -199,6 +202,15 @@ c2_status_t C2FFMPEGVideoEncodeComponent::openEncoder() {
     mCtx->hw_frames_ctx = av_buffer_ref(mFramesRef);
     mCtx->bit_rate = bitrate;
     mCtx->max_b_frames = 0;
+    // Constant and variable bitrate: the firmware's picture-level rate control (mode 1, bits
+    // per pixel, the one that came closest in the sweep); constant QP when the client
+    // ignores bitrate. Constant bitrate also caps the peak and holds a 1 s buffer.
+    if (mode != C2Config::BITRATE_IGNORE) {
+        av_opt_set_int(mCtx->priv_data, "fw_rc", 1, 0);   // not every encoder has it yet
+        mCtx->rc_buffer_size = bitrate;
+        if (mode == C2Config::BITRATE_CONST)
+            mCtx->rc_max_rate = bitrate;
+    }
     if (syncUs < 0)
         mCtx->gop_size = INT_MAX;               // only the first picture is a sync frame
     else if (syncUs == 0)

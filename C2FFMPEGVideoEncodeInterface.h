@@ -33,6 +33,7 @@ public:
     float getFrameRate() const { return mFrameRate->value; }
     uint32_t getBitrate() const { return mBitrate->value; }
     C2Config::bitrate_mode_t getBitrateMode() const { return mBitrateMode->value; }
+    bool getLowLatency() const { return mLowLatency->value; }
     uint32_t getQuality() const { return mQuality->value; }
     C2Config::profile_t getProfile() const { return mProfileLevel->profile; }
     C2Config::level_t getLevel() const { return mProfileLevel->level; }
@@ -53,6 +54,8 @@ private:
     static C2R PictureQuantizationSetter(bool mayBlock,
                                          C2P<C2StreamPictureQuantizationTuning::output>& me);
     static C2R GopSetter(bool mayBlock, C2P<C2StreamGopTuning::output>& me);
+    static C2R InputDelaySetter(bool mayBlock, C2P<C2PortActualDelayTuning::input>& me,
+                                const C2P<C2GlobalLowLatencyModeTuning>& lowLatency);
     static C2R ProfileLevelSetter(bool mayBlock, C2P<C2StreamProfileLevelInfo::output>& me,
                                   const C2P<C2StreamPictureSizeInfo::input>& size,
                                   const C2P<C2StreamFrameRateInfo::output>& frameRate,
@@ -69,6 +72,7 @@ private:
     std::shared_ptr<C2StreamQualityTuning::output> mQuality;
     std::shared_ptr<C2StreamPictureQuantizationTuning::output> mPictureQuantization;
     std::shared_ptr<C2StreamGopTuning::output> mGop;
+    std::shared_ptr<C2GlobalLowLatencyModeTuning> mLowLatency;
     std::shared_ptr<C2PortActualDelayTuning::input> mActualInputDelay;
     std::shared_ptr<C2StreamIntraRefreshTuning::output> mIntraRefresh;
     std::shared_ptr<C2StreamProfileLevelInfo::output> mProfileLevel;

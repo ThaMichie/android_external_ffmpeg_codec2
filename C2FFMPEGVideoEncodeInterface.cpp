@@ -63,10 +63,21 @@ C2FFMPEGVideoEncodeInterface::C2FFMPEGVideoEncodeInterface(
                     0u, (uint64_t)(C2MemoryUsage::CPU_READ | C2AndroidMemoryUsage::HW_CODEC_READ)))
             .build());
 
-    // One picture in flight on the engine while the next is prepared (async_depth 2)
+    // Low-latency mode (MediaFormat low-latency): each picture's output before the next input
+    addParameter(
+            DefineParam(mLowLatency, C2_PARAMKEY_LOW_LATENCY_MODE)
+            .withDefault(new C2GlobalLowLatencyModeTuning(false))
+            .withFields({C2F(mLowLatency, value)})
+            .withSetter(Setter<decltype(*mLowLatency)>::NonStrictValueWithNoDeps)
+            .build());
+
+    // One picture in flight on the engine while the next is prepared (async_depth 2), none in
+    // low-latency mode (async_depth 1)
     addParameter(
             DefineParam(mActualInputDelay, C2_PARAMKEY_INPUT_DELAY)
-            .withConstValue(new C2PortActualDelayTuning::input(1u))
+            .withDefault(new C2PortActualDelayTuning::input(1u))
+            .withFields({C2F(mActualInputDelay, value).inRange(0, 1)})
+            .withSetter(InputDelaySetter, mLowLatency)
             .build());
 
     addParameter(
@@ -128,17 +139,13 @@ C2FFMPEGVideoEncodeInterface::C2FFMPEGVideoEncodeInterface(
             .withSetter(PictureQuantizationSetter)
             .build());
 
-    // GOP: the encoder codes I and P pictures only, so B-frame requests are clamped to 0, and
-    // with no reordering the input delay is 0
+    // GOP: the encoder codes I and P pictures only, so B-frame requests are clamped to 0 (no
+    // reordering; the input delay above counts pictures on the engine)
     addParameter(
             DefineParam(mGop, C2_PARAMKEY_GOP)
             .withDefault(C2StreamGopTuning::output::AllocShared(0 /* flex */, 0u))
             .withFields({C2F(mGop, m.values[0].type_).any(), C2F(mGop, m.values[0].count).any()})
             .withSetter(GopSetter)
-            .build());
-    addParameter(
-            DefineParam(mActualInputDelay, C2_PARAMKEY_INPUT_DELAY)
-            .withConstValue(new C2PortActualDelayTuning::input(0u))
             .build());
 
     // Intra refresh: not offered until the firmware's mode is measured
@@ -258,6 +265,14 @@ C2R C2FFMPEGVideoEncodeInterface::PictureQuantizationSetter(bool mayBlock __unus
         me.set().m.values[i].max = qmax;
         me.set().m.values[i].min = qmin;
     }
+    return C2R::Ok();
+}
+
+// Pictures on the engine before the first output: none in low-latency mode
+C2R C2FFMPEGVideoEncodeInterface::InputDelaySetter(
+        bool /* mayBlock */, C2P<C2PortActualDelayTuning::input>& me,
+        const C2P<C2GlobalLowLatencyModeTuning>& lowLatency) {
+    me.set().value = lowLatency.v.value ? 0 : 1;
     return C2R::Ok();
 }
 

@@ -263,6 +263,12 @@ c2_status_t C2FFMPEGVideoEncodeComponent::openEncoder() {
     // the client's QP bounds (MediaFormat video-qp-*-min/max) for the rate control
     mCtx->qmin = qpMin;
     mCtx->qmax = qpMax;
+    // Low-latency mode: one picture on the engine at a time, each picture out before the next
+    // goes in (the interface declares an input delay of 0 then)
+    if (mIntf->getLowLatency()) {
+        av_opt_set_int(mCtx->priv_data, "async_depth", 1, 0);
+        ALOGI("openEncoder: low-latency mode, one picture in flight");
+    }
     mBitrate = bitrate;
     mFrameRate = fps;
     if (syncUs < 0)

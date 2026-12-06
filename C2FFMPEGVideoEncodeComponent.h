@@ -97,6 +97,7 @@ private:
     // VIC reads the input blocks (vendor.codec2.ffmpeg.enc.zerocopy) until a block layout
     // or the device refuses; then the CPU converts them
     bool mZeroCopy = false;
+    int mInputPath = 0;   // last logged input path: 1 zero-copy, 2 CPU
     std::map<std::pair<uint64_t, uint64_t>, InputLayout> mInputLayouts;
 };
 

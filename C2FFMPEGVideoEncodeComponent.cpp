@@ -522,7 +522,14 @@ c2_status_t C2FFMPEGVideoEncodeComponent::sendFrame(const std::unique_ptr<C2Work
     AVFrame* frame = av_frame_alloc();
     if (!frame)
         return C2_NO_MEMORY;
-    if (!mZeroCopy || !uploadBlock(block, frame)) {
+    const bool zeroCopy = mZeroCopy && uploadBlock(block, frame);
+    if (mInputPath != (zeroCopy ? 1 : 2)) {
+        mInputPath = zeroCopy ? 1 : 2;
+        ALOGI("sendFrame: input %ux%u %s", block.crop().width, block.crop().height,
+              zeroCopy ? "zero-copy: VIC reads the input block"
+                       : "on the CPU: block mapped, converted and uploaded");
+    }
+    if (!zeroCopy) {
         // The CPU path: the block mapped for reading, converted and uploaded
         C2GraphicView view = block.map().get();
         if (view.error() != C2_OK) {

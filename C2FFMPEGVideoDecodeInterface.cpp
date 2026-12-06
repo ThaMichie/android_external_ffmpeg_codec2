@@ -214,6 +214,53 @@ C2FFMPEGVideoDecodeInterface::C2FFMPEGVideoDecodeInterface(
                     .withSetter(ProfileLevelSetter, mSize)
                     .build());
         }
+        // MPEG-4 Part 2 and H.263: the profiles and levels AOSP's C2SoftMpeg4Dec
+        // declares. Without the parameter, Android lists no profile at all for these
+        // decoders and apps (and CTS) reject every stream that names one.
+        else if (strcasecmp(componentInfo->mediaType, MEDIA_MIMETYPE_VIDEO_MPEG4) == 0) {
+            addParameter(
+                    DefineParam(mProfileLevel, C2_PARAMKEY_PROFILE_LEVEL)
+                    .withDefault(new C2StreamProfileLevelInfo::input(0u,
+                            C2Config::PROFILE_MP4V_SIMPLE, C2Config::LEVEL_MP4V_3))
+                    .withFields({
+                        C2F(mProfileLevel, profile).equalTo(
+                                C2Config::PROFILE_MP4V_SIMPLE),
+                        C2F(mProfileLevel, level).oneOf({
+                                C2Config::LEVEL_MP4V_0,
+                                C2Config::LEVEL_MP4V_0B,
+                                C2Config::LEVEL_MP4V_1,
+                                C2Config::LEVEL_MP4V_2,
+                                C2Config::LEVEL_MP4V_3,
+                                C2Config::LEVEL_MP4V_3B,
+                                C2Config::LEVEL_MP4V_4,
+                                C2Config::LEVEL_MP4V_4A,
+                                C2Config::LEVEL_MP4V_5,
+                                C2Config::LEVEL_MP4V_6,
+                        })
+                    })
+                    .withSetter(ProfileLevelSetter, mSize)
+                    .build());
+        }
+        else if (strcasecmp(componentInfo->mediaType, MEDIA_MIMETYPE_VIDEO_H263) == 0) {
+            addParameter(
+                    DefineParam(mProfileLevel, C2_PARAMKEY_PROFILE_LEVEL)
+                    .withDefault(new C2StreamProfileLevelInfo::input(0u,
+                            C2Config::PROFILE_H263_BASELINE, C2Config::LEVEL_H263_30))
+                    .withFields({
+                        C2F(mProfileLevel, profile).oneOf({
+                                C2Config::PROFILE_H263_BASELINE,
+                                C2Config::PROFILE_H263_ISWV2}),
+                        C2F(mProfileLevel, level).oneOf({
+                                C2Config::LEVEL_H263_10,
+                                C2Config::LEVEL_H263_20,
+                                C2Config::LEVEL_H263_30,
+                                C2Config::LEVEL_H263_40,
+                                C2Config::LEVEL_H263_45,
+                        })
+                    })
+                    .withSetter(ProfileLevelSetter, mSize)
+                    .build());
+        }
     }
 
     C2ChromaOffsetStruct locations[1] = { C2ChromaOffsetStruct::ITU_YUV_420_0() };

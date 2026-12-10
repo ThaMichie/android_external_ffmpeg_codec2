@@ -59,6 +59,7 @@ private:
     c2_status_t openEncoder();
     void closeEncoder();
     c2_status_t fillFrame(const C2GraphicView& view, AVFrame* hwFrame);
+    c2_status_t fillFrameRgb(const C2GraphicView& view, AVFrame* hwFrame);
     // Plane layout of an input buffer (gralloc mapper), for VIC to read it as a dma-buf
     struct InputLayout {
         uint32_t fourcc = 0;    // DRM format: NV12, NV21 or YUV420 (0: not usable)
@@ -94,6 +95,13 @@ private:
     // Threads of the CPU input conversion, started with its first use
     unsigned mConvertThreads = 1;
     std::unique_ptr<SliceRunner> mConverter;
+    // RGB input (screen recording): the matrix and range it is converted with, from the
+    // colour aspects, and one swscale context per conversion slice
+    C2Color::matrix_t mRgbMatrix = C2Color::MATRIX_UNSPECIFIED;
+    C2Color::range_t mRgbRange = C2Color::RANGE_UNSPECIFIED;
+    std::vector<struct SwsContext*> mRgbSws;
+    std::vector<uint8_t> mRgbTail;   // an odd last row, twice
+    bool mRgbLogged = false;
     // VIC reads the input blocks (vendor.codec2.ffmpeg.enc.zerocopy) until a block layout
     // or the device refuses; then the CPU converts them
     bool mZeroCopy = false;

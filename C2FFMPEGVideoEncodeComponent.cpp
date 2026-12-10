@@ -17,6 +17,7 @@
 #define LOG_TAG "C2FFMPEGVideoEncodeComponent"
 #include <log/log.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <mutex>
 
@@ -279,6 +280,8 @@ c2_status_t C2FFMPEGVideoEncodeComponent::openEncoder() {
         mCtx->gop_size = std::max(1, (int)lround(syncUs * (double)fps / 1e6));
     // Parameter sets go out once as codec-specific data; packets carry the opaque frame index
     mCtx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER | AV_CODEC_FLAG_COPY_OPAQUE;
+    mRgbMatrix = aspects ? aspects->matrix : C2Color::MATRIX_UNSPECIFIED;
+    mRgbRange = aspects ? aspects->range : C2Color::RANGE_UNSPECIFIED;
     if (aspects) {
         mCtx->color_range = toAvRange(aspects->range);
         mCtx->color_primaries = toAvPrimaries(aspects->primaries);
@@ -299,6 +302,10 @@ c2_status_t C2FFMPEGVideoEncodeComponent::openEncoder() {
 void C2FFMPEGVideoEncodeComponent::closeEncoder() {
     avcodec_free_context(&mCtx);
     av_frame_free(&mSwFrame);
+    for (SwsContext*& ctx : mRgbSws) {
+        sws_freeContext(ctx);
+        ctx = nullptr;
+    }
     av_packet_free(&mPacket);
     av_buffer_unref(&mFramesRef);
     av_buffer_unref(&mDeviceRef);
@@ -327,6 +334,146 @@ c2_status_t C2FFMPEGVideoEncodeComponent::onFlush_sm() {
 }
 
 /*
+ * RGB input, as screen recording sends it (SurfaceFlinger composes RGBA): converted on
+ * the CPU into the NV12 staging frame by libswscale (NEON input and output on arm64),
+ * then uploaded like YUV input. Full-range RGB in; the matrix and range out follow the
+ * colour aspects, BT.601 limited when they don't say (as the AOSP software encoders).
+ * Horizontal slices run in parallel, one swscale context each.
+ */
+static AVPixelFormat rgbPixelFormat(const C2PlanarLayout& layout, const uint8_t* const* data) {
+    const C2PlaneInfo& rp = layout.planes[C2PlanarLayout::PLANE_R];
+    const C2PlaneInfo& gp = layout.planes[C2PlanarLayout::PLANE_G];
+    const C2PlaneInfo& bp = layout.planes[C2PlanarLayout::PLANE_B];
+    if (rp.rowInc != gp.rowInc || rp.rowInc != bp.rowInc || rp.colInc != gp.colInc ||
+        rp.colInc != bp.colInc || rp.allocatedDepth != 8 || rp.bitDepth != 8)
+        return AV_PIX_FMT_NONE;
+    const uint8_t* r = data[C2PlanarLayout::PLANE_R];
+    const uint8_t* g = data[C2PlanarLayout::PLANE_G];
+    const uint8_t* b = data[C2PlanarLayout::PLANE_B];
+    // With alpha, it must be the fourth byte (an alpha-first layout would read past the end)
+    const uint8_t* a = layout.type == C2PlanarLayout::TYPE_RGBA && layout.numPlanes > 3
+            ? data[C2PlanarLayout::PLANE_A] : nullptr;
+    if (rp.colInc == 4 && g == r + 1 && b == r + 2 && (!a || a == r + 3))
+        return AV_PIX_FMT_RGB0;     // R G B A/X: the alpha is not used
+    if (rp.colInc == 4 && g == b + 1 && r == b + 2 && (!a || a == b + 3))
+        return AV_PIX_FMT_BGR0;
+    if (rp.colInc == 3 && g == r + 1 && b == r + 2)
+        return AV_PIX_FMT_RGB24;
+    if (rp.colInc == 3 && g == b + 1 && r == b + 2)
+        return AV_PIX_FMT_BGR24;
+    return AV_PIX_FMT_NONE;
+}
+
+// Repeats the picture's right column and bottom row up to the coded size
+static void padNv12(uint8_t* y, ptrdiff_t yStride, uint8_t* uv, ptrdiff_t uvStride,
+                    int width, int height, int codedW, int codedH) {
+    const int cw = (width + 1) / 2, ch = (height + 1) / 2;
+    for (int row = 0; row < height && width < codedW; row++)
+        memset(y + row * yStride + width, y[row * yStride + width - 1], codedW - width);
+    for (int row = height; row < codedH; row++)
+        memcpy(y + row * yStride, y + (row - 1) * yStride, codedW);
+    for (int row = 0; row < ch && cw * 2 < codedW; row++) {
+        uint8_t* line = uv + row * uvStride;
+        for (int x = cw * 2; x < codedW; x += 2) {
+            line[x] = line[cw * 2 - 2];
+            line[x + 1] = line[cw * 2 - 1];
+        }
+    }
+    for (int row = ch; row < codedH / 2; row++)
+        memcpy(uv + row * uvStride, uv + (row - 1) * uvStride, codedW);
+}
+
+c2_status_t C2FFMPEGVideoEncodeComponent::fillFrameRgb(const C2GraphicView& view,
+                                                       AVFrame* hwFrame) {
+    const C2PlanarLayout& layout = view.layout();
+    const AVPixelFormat fmt = rgbPixelFormat(layout, view.data());
+    const int width = view.width(), height = view.height();
+    // An odd last row is also written to the row under it, which must be in the frame
+    if (fmt == AV_PIX_FMT_NONE || width > mSwFrame->width || height > mSwFrame->height ||
+        ((height & 1) && height >= mSwFrame->height)) {
+        ALOGE("fillFrameRgb: unsupported RGB input %dx%d (layout type %d)", width, height,
+              layout.type);
+        return C2_BAD_VALUE;
+    }
+    const int cs = mRgbMatrix == C2Color::MATRIX_BT709 ? SWS_CS_ITU709
+                 : mRgbMatrix == C2Color::MATRIX_BT2020 ||
+                   mRgbMatrix == C2Color::MATRIX_BT2020_CONSTANT ? SWS_CS_BT2020
+                 : SWS_CS_ITU601;
+    const int fullOut = mRgbRange == C2Color::RANGE_FULL;
+    if (!mRgbLogged) {
+        ALOGI("fillFrameRgb: %dx%d %s input to NV12 (swscale), matrix %d range %d",
+              width, height, av_get_pix_fmt_name(fmt), mRgbMatrix, mRgbRange);
+        mRgbLogged = true;
+    }
+    if (av_frame_make_writable(mSwFrame) < 0)
+        return C2_NO_MEMORY;
+    if (!mConverter && mConvertThreads > 1)
+        mConverter = std::make_unique<SliceRunner>(mConvertThreads);
+
+    // Slices of even height, so that each one's chroma is exactly the 2x2 average of its
+    // pixels (a slice of odd height would be resampled); an odd last row is converted as
+    // two copies of itself into that row and the padding row under it
+    const int n = mConverter ? (int)mConverter->threads() : 1;
+    const int evenH = height & ~1;
+    const int rows = ((evenH + n - 1) / n + 1) & ~1;
+    if ((int)mRgbSws.size() < n + 1)
+        mRgbSws.resize(n + 1, nullptr);
+    const ptrdiff_t srcStride = layout.planes[C2PlanarLayout::PLANE_R].rowInc;
+    const uint8_t* src = std::min({view.data()[0], view.data()[1], view.data()[2]});
+    std::atomic<bool> failed = false;
+    auto convert = [&](SwsContext*& ctx, const uint8_t* in0, ptrdiff_t stride, int row0, int h) {
+        // FAST_BILINEAR: at 1:1 size, the 4:2:0 chroma is the 2x2 box average
+        ctx = sws_getCachedContext(ctx, width, h, fmt, width, h, AV_PIX_FMT_NV12,
+                                   SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
+        if (!ctx) {
+            failed = true;
+            return;
+        }
+        sws_setColorspaceDetails(ctx, sws_getCoefficients(SWS_CS_DEFAULT), 1,
+                                 sws_getCoefficients(cs), fullOut, 0, 1 << 16, 1 << 16);
+        const uint8_t* in[4] = { in0 };
+        const int inStride[4] = { (int)stride };
+        uint8_t* out[4] = { mSwFrame->data[0] + row0 * mSwFrame->linesize[0],
+                            mSwFrame->data[1] + row0 / 2 * mSwFrame->linesize[1] };
+        if (sws_scale(ctx, in, inStride, 0, h, out, mSwFrame->linesize) != h)
+            failed = true;
+    };
+    auto slice = [&](int i) {
+        const int row0 = i * rows, h = std::min(rows, evenH - row0);
+        if (h > 0)
+            convert(mRgbSws[i], src + row0 * srcStride, srcStride, row0, h);
+    };
+    if (mConverter)
+        mConverter->run(n, slice);
+    else
+        slice(0);
+    if (height & 1) {   // the row under it exists (checked above)
+        const size_t bytes = (size_t)width * av_get_padded_bits_per_pixel(
+                av_pix_fmt_desc_get(fmt)) / 8;
+        mRgbTail.resize(bytes * 2);
+        memcpy(mRgbTail.data(), src + (height - 1) * srcStride, bytes);
+        memcpy(mRgbTail.data() + bytes, mRgbTail.data(), bytes);
+        convert(mRgbSws[n], mRgbTail.data(), bytes, height - 1, 2);
+    }
+    if (failed) {
+        ALOGE("fillFrameRgb: RGB conversion failed (%dx%d %s)", width, height,
+              av_get_pix_fmt_name(fmt));
+        return C2_CORRUPTED;
+    }
+    padNv12(mSwFrame->data[0], mSwFrame->linesize[0], mSwFrame->data[1],
+            mSwFrame->linesize[1], width, height, mSwFrame->width, mSwFrame->height);
+
+    int err = av_hwframe_get_buffer(mFramesRef, hwFrame, 0);
+    if (err >= 0)
+        err = av_hwframe_transfer_data(hwFrame, mSwFrame, 0);
+    if (err < 0) {
+        ALOGE("fillFrameRgb: upload to the hardware frame failed: %s", av_err2str(err));
+        return C2_CORRUPTED;
+    }
+    return C2_OK;
+}
+
+/*
  * Input as the client wrote it (YUV 4:2:0, planar or semi-planar, any strides) into the
  * NV12 staging frame, edges repeated up to the coded size, then uploaded to a hardware
  * frame (VIC or CPU, by the envideo device). Gralloc dma-bufs in the encoder's block-linear
@@ -336,6 +483,8 @@ c2_status_t C2FFMPEGVideoEncodeComponent::onFlush_sm() {
  */
 c2_status_t C2FFMPEGVideoEncodeComponent::fillFrame(const C2GraphicView& view, AVFrame* hwFrame) {
     const C2PlanarLayout& layout = view.layout();
+    if (layout.type == C2PlanarLayout::TYPE_RGB || layout.type == C2PlanarLayout::TYPE_RGBA)
+        return fillFrameRgb(view, hwFrame);
     if (layout.type != C2PlanarLayout::TYPE_YUV || layout.numPlanes < 3) {
         ALOGE("fillFrame: input is not YUV (layout type %d)", layout.type);
         return C2_BAD_VALUE;
